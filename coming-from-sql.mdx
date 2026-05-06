@@ -1,0 +1,492 @@
+---
+title: 'Translating SQL queries into Slick Scala expressions'
+description: 'Side-by-side translations of SQL statements to equivalent type-safe Slick query expressions in Scala, covering selects, joins, and writes.'
+keywords: ['sql', 'slick', 'query', 'translation', 'select', 'insert', 'update', 'delete', 'join', 'filter']
+---
+
+Slick's type-safe query API is modeled closely on Scala's collections library, which means most SQL operations have a direct Scala equivalent. If you can picture your database table as a `Seq` of rows, the corresponding Slick query usually follows the same logic. This guide walks through the most common SQL operations and shows their Slick counterparts side by side.
+
+The examples below use a simple schema with two tables:
+
+```scala
+// Table definitions
+class People(tag: Tag) extends Table[(Int, String, Int, Int)](tag, "PERSON") {
+  def id        = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name      = column[String]("NAME")
+  def age       = column[Int]("AGE")
+  def addressId = column[Int]("ADDRESS_ID")
+  def *         = (id, name, age, addressId)
+  def address   = foreignKey("ADDRESS", addressId, addresses)(_.id)
+}
+val people = TableQuery[People]
+
+class Addresses(tag: Tag) extends Table[(Int, String, String)](tag, "ADDRESS") {
+  def id     = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def street = column[String]("STREET")
+  def city   = column[String]("CITY")
+  def *      = (id, street, city)
+}
+val addresses = TableQuery[Addresses]
+```
+
+---
+
+## SELECT
+
+### SELECT \*
+
+Fetch every column from a table.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.result
+    ```
+
+    `TableQuery.result` compiles to `SELECT *` on the mapped table.
+  </Tab>
+</Tabs>
+
+### SELECT specific columns
+
+Project to a subset of columns, with optional transformations.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT AGE, CONCAT(NAME, ' (', ID, ')')
+    FROM PERSON
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.map(p => (p.age, p.name ++ " (" ++ p.id.asColumnOf[String] ++ ")")).result
+    ```
+
+    `.map` is the Slick equivalent of `SELECT`. Use `++` for string concatenation (not `+`). Use `.asColumnOf[T]` to cast column types.
+  </Tab>
+</Tabs>
+
+---
+
+## WHERE
+
+Filter rows using a predicate.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    WHERE AGE >= 18 AND NAME = 'C. Vogt'
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.filter(p => p.age >= 18 && p.name === "C. Vogt").result
+    ```
+
+    Use `===` for equality (not `==`), `=!=` for inequality, `&&` for AND, and `||` for OR. Slick uses `===` because `==` is already taken by Scala for local comparisons.
+  </Tab>
+</Tabs>
+
+<Note>
+Slick uses 3-valued logic for `Option` columns, matching SQL `NULL` semantics. A predicate that evaluates to `NULL` is treated as `FALSE` in `filter`, `filterIf`, and `filterOpt`.
+</Note>
+
+---
+
+## ORDER BY
+
+Sort results by one or more columns.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    ORDER BY AGE ASC, NAME
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.sortBy(p => (p.age.asc, p.name)).result
+    ```
+
+    Pass a tuple to sort by multiple columns. `.asc` and `.desc` control direction. A single `ORDER BY` with multiple columns maps to one `.sortBy` call with a tuple — not chained `.sortBy` calls.
+  </Tab>
+</Tabs>
+
+---
+
+## LIMIT / OFFSET
+
+Paginate results.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    LIMIT 10 OFFSET 20
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.drop(20).take(10).result
+    ```
+
+    `.take(n)` maps to `LIMIT n` and `.drop(n)` maps to `OFFSET n`.
+  </Tab>
+</Tabs>
+
+---
+
+## INSERT
+
+### Insert a single row
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    INSERT INTO PERSON (NAME, AGE, ADDRESS_ID)
+    VALUES ('M Odersky', 12345, 1)
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.map(p => (p.name, p.age, p.addressId)) += ("M Odersky", 12345, 1)
+    ```
+
+    The query on the left selects which columns to insert into. Auto-incremented columns are automatically excluded — use `forceInsert` to override this.
+  </Tab>
+</Tabs>
+
+### Insert multiple rows
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    INSERT INTO PERSON (NAME, AGE, ADDRESS_ID)
+    VALUES ('A', 30, 1), ('B', 25, 2)
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.map(p => (p.name, p.age, p.addressId)) ++= Seq(
+      ("A", 30, 1),
+      ("B", 25, 2)
+    )
+    ```
+
+    `++=` inserts a `Seq` of rows in a single statement.
+  </Tab>
+</Tabs>
+
+---
+
+## UPDATE
+
+Update columns matching a filter.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    UPDATE PERSON
+    SET NAME = 'M. Odersky', AGE = 54321
+    WHERE NAME = 'M Odersky'
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people
+      .filter(_.name === "M Odersky")
+      .map(p => (p.name, p.age))
+      .update(("M. Odersky", 54321))
+    ```
+
+    `.filter` narrows the rows, `.map` selects which columns to update, and `.update` provides the new values.
+  </Tab>
+</Tabs>
+
+---
+
+## DELETE
+
+Delete rows matching a filter.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    DELETE FROM PERSON
+    WHERE NAME = 'M. Odersky'
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.filter(_.name === "M. Odersky").delete
+    ```
+
+    `.delete` is called on a filtered query, not on the full table.
+  </Tab>
+</Tabs>
+
+---
+
+## JOIN
+
+### Inner join
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT P.NAME, A.CITY
+    FROM PERSON P
+    JOIN ADDRESS A ON P.ADDRESS_ID = A.ID
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    // Explicit join DSL
+    (people join addresses on (_.addressId === _.id))
+      .map { case (p, a) => (p.name, a.city) }
+      .result
+
+    // Equivalent for-comprehension
+    (for {
+      p <- people
+      a <- addresses if p.addressId === a.id
+    } yield (p.name, a.city)).result
+    ```
+
+    Both forms compile to the same SQL. The for-comprehension syntax is convenient when joining multiple tables.
+  </Tab>
+</Tabs>
+
+### Left join
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT P.NAME, A.CITY
+    FROM ADDRESS A
+    LEFT JOIN PERSON P ON P.ADDRESS_ID = A.ID
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    (addresses joinLeft people on (_.id === _.addressId))
+      .map { case (a, p) => (p.map(_.name), a.city) }
+      .result
+    ```
+
+    Slick lifts the optionally-joined side into `Option[Row]`. Use `.map` on the option to access columns. This lets you distinguish a non-matched row from a matched row with all-null columns.
+  </Tab>
+</Tabs>
+
+---
+
+## GROUP BY and aggregates
+
+### GROUP BY with COUNT
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT ADDRESS_ID, COUNT(*)
+    FROM PERSON
+    GROUP BY ADDRESS_ID
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people
+      .groupBy(_.addressId)
+      .map { case (addressId, group) => (addressId, group.length) }
+      .result
+    ```
+
+    A `groupBy` call must always be followed by a `map` call. `group.length` maps to `COUNT(*)`.
+  </Tab>
+</Tabs>
+
+### GROUP BY with AVG
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT ADDRESS_ID, AVG(AGE)
+    FROM PERSON
+    GROUP BY ADDRESS_ID
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people
+      .groupBy(_.addressId)
+      .map { case (addressId, group) => (addressId, group.map(_.age).avg) }
+      .result
+    ```
+
+    You must explicitly map from the group to the column before calling an aggregate. This differs from SQL where GROUP BY implicitly makes all non-key columns into aggregable collections.
+  </Tab>
+</Tabs>
+
+### Aggregate functions
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT MAX(AGE), MIN(AGE), SUM(AGE), AVG(AGE)
+    FROM PERSON
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    val ages = people.map(_.age)
+
+    ages.max.result   // MAX(AGE) → Option[Int]
+    ages.min.result   // MIN(AGE) → Option[Int]
+    ages.sum.result   // SUM(AGE) → Option[Int]
+    ages.avg.result   // AVG(AGE) → Option[Double]
+    ```
+
+    Aggregate methods like `max` are called on a column query (not on the table directly). They return `Option` because they can return `NULL` on an empty table.
+  </Tab>
+</Tabs>
+
+### HAVING
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT ADDRESS_ID
+    FROM PERSON
+    GROUP BY ADDRESS_ID
+    HAVING AVG(AGE) > 50
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people
+      .groupBy(_.addressId)
+      .map { case (addressId, group) => (addressId, group.map(_.age).avg) }
+      .filter { case (_, avgAge) => avgAge > 50.0 }
+      .map(_._1)
+      .result
+    ```
+
+    Slick has no separate `having` method. Apply `.filter` after the aggregating `.map` to achieve the same result.
+  </Tab>
+</Tabs>
+
+---
+
+## Subqueries and IN
+
+### IN with a subquery
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON P
+    WHERE P.ID IN (
+      SELECT ID FROM ADDRESS WHERE CITY = 'New York City'
+    )
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    val addressIds = addresses.filter(_.city === "New York City").map(_.id)
+    people.filter(_.id in addressIds).result
+    ```
+
+    Because Slick queries are composable values, you can pass one query as the argument to `.in`. Slick executes this as a single SQL statement with a subquery.
+  </Tab>
+</Tabs>
+
+### IN with a Scala collection
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    WHERE ID IN (1, 2, 3)
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.filter(_.id inSet Set(1, 2, 3)).result
+    ```
+
+    Use `.inSet` when the values come from an in-memory Scala collection rather than another query.
+  </Tab>
+</Tabs>
+
+---
+
+## LIKE
+
+Pattern-match strings.
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT * FROM PERSON
+    WHERE NAME LIKE 'J%'
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.filter(_.name like "J%").result
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## CASE expressions
+
+<Tabs>
+  <Tab title="SQL">
+    ```sql
+    SELECT
+      CASE
+        WHEN ADDRESS_ID = 1 THEN 'A'
+        WHEN ADDRESS_ID = 2 THEN 'B'
+      END
+    FROM PERSON
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    people.map(p =>
+      Case
+        If(p.addressId === 1) Then "A"
+        If(p.addressId === 2) Then "B"
+    ).result
+    ```
+
+    Slick provides a small DSL for SQL `CASE` expressions. Scala's built-in `if` expressions cannot be used here because they are evaluated locally, not translated to SQL.
+  </Tab>
+</Tabs>
+
+---
+
+## Compiled queries
+
+Slick translates Scala queries to SQL at runtime, which takes time for complex queries. To avoid this overhead on repeated executions, compile queries upfront and cache the result:
+
+```scala
+val compiledQuery = Compiled { (minAge: Rep[Int]) =>
+  people.filter(_.age >= minAge)
+}
+
+// Execute with different parameters — SQL is compiled only once
+db.run(compiledQuery(18).result)
+db.run(compiledQuery(65).result)
+```
+
+Compiled queries are especially useful for hot paths that run thousands of times per second.

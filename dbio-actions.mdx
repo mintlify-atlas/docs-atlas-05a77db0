@@ -1,0 +1,228 @@
+---
+title: "Database I/O actions and asynchronous execution in Slick"
+description: "Understand how Slick's DBIOAction type works, how to compose multiple actions, run them on a database, and stream results reactively."
+---
+
+Everything you can do against a database in Slick—running a query, creating a table, inserting a row—is represented as a `DBIOAction`. Actions are values: you build them, compose them, and eventually hand them to a `Database` to execute. This model keeps database logic purely functional and makes it straightforward to reason about sequencing, transactions, and error handling.
+
+## The DBIOAction type
+
+`DBIOAction[R, S, E]` is parameterised by three types:
+
+| Parameter | Meaning |
+|-----------|---------|
+| `R` | The result type produced when the action completes |
+| `S` | Streaming shape — `NoStream` for non-streaming actions, `Streaming[T]` for streaming ones |
+| `E` | Effect type — a phantom type that tracks what kind of database work the action performs |
+
+In practice you will mostly use the two type aliases:
+
+```scala
+type DBIO[+R]               = DBIOAction[R, NoStream, Effect.All]
+type StreamingDBIO[+R, +T]  = DBIOAction[R, Streaming[T], Effect.All]
+```
+
+Every query result (`myQuery.result`), insert (`myTable += row`), schema action (`myTable.schema.create`), and anything else executable produces a `DBIOAction`.
+
+## Running actions: db.run()
+
+Call `db.run(action)` to execute a `DBIOAction`. The calling thread is never blocked; execution starts immediately in the background and the result is delivered as a Scala `Future`:
+
+```scala
+val q = for (c <- coffees) yield c.name
+val a = q.result
+val f: Future[Seq[String]] = db.run(a)
+
+f.onComplete {
+  case Success(s) => println(s"Result: $s")
+  case Failure(t) => t.printStackTrace()
+}
+```
+
+## Streaming with db.stream()
+
+Collection-valued queries also support streaming. Instead of materialising the entire result into memory, `db.stream` returns a Reactive Streams `Publisher` that emits elements one by one:
+
+```scala
+val q = for (c <- coffees) yield c.name
+val a = q.result
+val p: DatabasePublisher[String] = db.stream(a)
+
+// DatabasePublisher has a convenience foreach method.
+// Use Akka Streams for more elaborate stream processing.
+p.foreach { s => println(s"Element: $s") }
+```
+
+Execution does not start until a `Subscriber` attaches to the `Publisher`. Each subscriber triggers an independent execution of the action.
+
+<Note>
+Some databases require specific session parameters for true server-side streaming. PostgreSQL, for example, needs `.withStatementParameters(rsType = ResultSetType.ForwardOnly, rsConcurrency = ResultSetConcurrency.ReadOnly, fetchSize = n)` combined with `.transactionally`.
+</Note>
+
+### Streaming JDBC blobs
+
+When streaming a result set that contains JDBC low-level types like `Blob`, use `mapResult` to process values synchronously on the database thread before they are signaled downstream:
+
+```scala
+val q  = for (c <- coffees) yield c.image
+val a  = q.result
+val p1: DatabasePublisher[Blob]       = db.stream(a)
+val p2: DatabasePublisher[Array[Byte]] = p1.mapResult { b =>
+  // Executed synchronously on the database thread
+  b.getBytes(0, b.length().toInt)
+}
+```
+
+## Composing actions
+
+`DBIOAction`s are strictly sequential—a session executes them one after another. The combinators mirror those on `Future`.
+
+### Sequential combinators
+
+```scala
+val ins1: DBIO[Int] = coffees += ("Colombian", 7.99)
+val ins2: DBIO[Int] = coffees += ("French_Roast", 8.99)
+
+// Run both, discard results
+val a1: DBIO[Unit]         = DBIO.seq(ins1, ins2)
+
+// Run both, keep result of ins2
+val a2: DBIO[Int]          = ins1 andThen ins2
+
+// Run both, keep both results as a tuple
+val a3: DBIO[(Int, Int)]   = ins1 zip ins2
+
+// Run a collection of actions and collect all results
+val a4: DBIO[Vector[Int]]  = DBIO.sequence(Vector(ins1, ins2))
+```
+
+<Tip>
+Prefer combinators that do not take an `ExecutionContext` (such as `andThen`, `zip`, and `DBIO.seq`) wherever possible. Slick can fuse adjacent database-only actions for more efficient execution when no non-database computation sits between them.
+</Tip>
+
+### Dynamic sequencing with flatMap and map
+
+When the next action depends on the result of the previous one, use `flatMap`, `map`, or a for-comprehension:
+
+```scala
+val action = coffees.filter(_.name.startsWith("ESPRESSO"))
+  .map(_.name)
+  .result
+  .flatMap { names =>
+    DBIO.seq(names.map(n => coffees.filter(_.name === n).delete): _*)
+  }
+```
+
+These methods require an implicit `ExecutionContext` so that Slick can ensure non-database code does not run on the database thread pool.
+
+### DBIO.fold
+
+For working with a runtime-determined sequence of actions and accumulating results based on previous output, use `DBIO.fold`:
+
+```scala
+val counts: Seq[DBIO[Int]] = queries.map(_.length.result)
+val total: DBIO[Int] = DBIO.fold(counts, 0)(_ + _)
+```
+
+## Transactions
+
+Wrap any composed action with `.transactionally` to run it inside a database transaction. The entire action either succeeds and commits, or fails and rolls back atomically:
+
+```scala
+val a = (for {
+  ns <- coffees.filter(_.name.startsWith("ESPRESSO")).map(_.name).result
+  _  <- DBIO.seq(ns.map(n => coffees.filter(_.name === n).delete): _*)
+} yield ()).transactionally
+
+val f: Future[Unit] = db.run(a)
+```
+
+<Warning>
+Atomicity is guaranteed at the *outermost* `transactionally` boundary only. Nested `transactionally` calls run inside the existing transaction without creating savepoints. Apply error recovery combinators carefully—failure inside a nested sequence may not roll back the entire outer transaction.
+</Warning>
+
+### Forcing a rollback
+
+Return `DBIO.failed` inside a `flatMap` to trigger an explicit rollback:
+
+```scala
+val rollbackAction = (coffees ++= Seq(
+  ("Cold_Drip", new SerialBlob(Array[Byte](101))),
+  ("Dutch_Coffee", new SerialBlob(Array[Byte](49)))
+)).flatMap { _ =>
+  DBIO.failed(new Exception("Roll it back"))
+}.transactionally
+```
+
+## Error handling
+
+<CardGroup cols={2}>
+  <Card title=".asTry">
+    Converts a `DBIO[R]` into a `DBIO[Try[R]]`. The resulting action always succeeds; failures are captured as `Failure(t)` inside the `Try`.
+
+    ```scala
+    val safe = riskyAction.asTry.flatMap {
+      case Failure(e) => DBIO.successful(e.getMessage)
+      case Success(v) => DBIO.successful(v.toString)
+    }
+    ```
+  </Card>
+  <Card title=".failed">
+    Inverts the action: succeeds with the `Throwable` if the original action failed, and fails if the original succeeded.
+  </Card>
+  <Card title=".andFinally">
+    Runs a cleanup action regardless of whether the preceding action succeeded or failed—analogous to `try...finally`.
+
+    ```scala
+    riskyAction.andFinally(cleanupAction)
+    ```
+  </Card>
+  <Card title=".cleanUp">
+    A more flexible variant of `andFinally`. Receives `Option[Throwable]` (present on failure) and can transform the error or decide how to fail the combined action.
+  </Card>
+</CardGroup>
+
+<Note>
+Actions produced by `.asTry` and `.failed` cannot be used for streaming.
+</Note>
+
+## Effect types
+
+Effect types are phantom types used to annotate what kind of database work an action performs. They do not affect execution in the standard Slick back-ends but can be used in application-level code—for example, to route reads to a replica and writes to a primary.
+
+| Effect | Meaning |
+|--------|---------|
+| `Effect.Read` | Reads data (DQL — `SELECT`) |
+| `Effect.Write` | Writes data (DML — `INSERT`, `UPDATE`, `DELETE`) |
+| `Effect.Schema` | Modifies schema (DDL — `CREATE`, `DROP`) |
+| `Effect.Transactional` | Runs inside a transaction (DTL) |
+| `Effect.All` | The bottom type; used by the `DBIO` and `StreamingDBIO` aliases |
+
+Effects compose via intersection types:
+
+```scala
+val action: DBIOAction[Int, NoStream, Effect.Write with Effect.Transactional] =
+  (coffees += ("Colombian", 7.99)).transactionally
+```
+
+## Pinning sessions
+
+By default, Slick acquires a database session for each database computation and releases it as soon as a non-database computation (such as the function in `flatMap`) is reached. Use `.withPinnedSession` to force a single session to be held for the entire duration of the action:
+
+```scala
+val a = (ins1 flatMap { _ => ins2 }).withPinnedSession
+```
+
+<Note>
+`.transactionally` always implies a pinned session. Fused actions (those combined with `andThen`, `zip`, or similar combinators that contain no non-database steps) also run inside a single session automatically.
+</Note>
+
+## JDBC interoperability
+
+When you need to drop down to raw JDBC for functionality not yet exposed by Slick, use `SimpleDBIO`. The action receives a JDBC `Connection` and runs on the database thread:
+
+```scala
+val getAutoCommit = SimpleDBIO[Boolean](_.connection.getAutoCommit)
+```
+
+If you access session state across multiple `SimpleDBIO` actions, combine them with `.withPinnedSession` or `.transactionally` to ensure they share the same connection.

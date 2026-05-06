@@ -1,0 +1,185 @@
+---
+title: "Managing database schema migrations for Slick projects"
+description: "Manage schema migrations for Slick-backed databases using Flyway, slick-migration-api, or Scala Forklift for version-controlled schema changes."
+---
+
+Slick is a query library, not a schema management tool. It does not include built-in support for versioned migrations, rollbacks, or tracking which schema changes have been applied. For production projects you need a separate migration tool. Three options work well with Slick codebases: Flyway (SQL-first, battle-tested), slick-migration-api (type-safe Scala DSL), and Scala Forklift (migration-aware codegen integration).
+
+## Comparing the options
+
+| | Flyway | slick-migration-api | Scala Forklift |
+|---|---|---|---|
+| Migration language | SQL or Java/Kotlin | Type-safe Scala DSL | Slick queries or SQL |
+| Slick codegen integration | Via Play example | Manual | Built-in |
+| SBT plugin | Yes | No | Yes |
+| Play Framework support | Yes | Manual | Yes |
+| Production maturity | High | Medium | Medium |
+| Learning curve | Low | Low–Medium | Medium |
+
+## Option 1: Flyway
+
+[Flyway](https://flywaydb.org/) applies SQL (or Java) migration scripts in version order and tracks which have run in a `flyway_schema_history` table. It is the most widely used migration tool in the JVM ecosystem and integrates cleanly alongside Slick.
+
+<Steps>
+  <Step title="Add the Flyway dependency">
+    ```scala build.sbt
+    libraryDependencies += "org.flywaydb" % "flyway-core" % "10.0.0"
+    ```
+  </Step>
+  <Step title="Write versioned SQL migration scripts">
+    Place scripts in `src/main/resources/db/migration/`. Flyway discovers them by name convention.
+
+    ```sql src/main/resources/db/migration/V1__create_users.sql
+    CREATE TABLE users (
+      id    SERIAL PRIMARY KEY,
+      name  VARCHAR(255) NOT NULL,
+      email VARCHAR(255) NOT NULL UNIQUE
+    );
+    ```
+
+    ```sql src/main/resources/db/migration/V2__add_created_at.sql
+    ALTER TABLE users ADD COLUMN created_at TIMESTAMP DEFAULT NOW();
+    ```
+  </Step>
+  <Step title="Run migrations at startup">
+    ```scala
+    import org.flywaydb.core.Flyway
+
+    val flyway = Flyway.configure()
+      .dataSource("jdbc:postgresql://localhost/mydb", "user", "password")
+      .load()
+
+    flyway.migrate()
+    ```
+  </Step>
+  <Step title="(Optional) Add the SBT plugin">
+    ```scala project/plugins.sbt
+    addSbtPlugin("io.github.davidmweber" % "flyway-sbt" % "7.4.0")
+    ```
+
+    ```scala build.sbt
+    flywayUrl      := "jdbc:postgresql://localhost/mydb"
+    flywayUser     := "user"
+    flywayPassword := "password"
+    ```
+
+    Run with `sbt flywayMigrate`.
+  </Step>
+</Steps>
+
+A full example combining Flyway with Play and Slick codegen is maintained at [github.com/playframework/play-scala-isolated-slick-example](https://github.com/playframework/play-scala-isolated-slick-example#database-migration).
+
+<Tip>
+Flyway is the right default for most production projects. Its plain-SQL approach means you can use any schema feature your database supports without waiting for library updates, and its history table makes it easy to audit what has been applied.
+</Tip>
+
+## Option 2: slick-migration-api
+
+[slick-migration-api](https://github.com/nafg/slick-migration-api) provides a type-safe Scala DSL for defining schema changes. Migrations are Slick values that can be composed, versioned, and executed programmatically without writing raw SQL.
+
+Add the dependency:
+
+```scala build.sbt
+libraryDependencies += "io.github.nafg.slick-migration-api" %% "slick-migration-api" % "0.10.0"
+```
+
+Define and apply migrations:
+
+```scala
+import slick.jdbc.H2Profile.api._
+import slick.migration.api._
+
+// Dialect tells slick-migration-api which SQL dialect to emit
+implicit val dialect: H2Dialect = new H2Dialect
+
+class Users(tag: Tag) extends Table[(Int, String)](tag, "USERS") {
+  def id   = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name = column[String]("NAME")
+  def *    = (id, name)
+}
+val users = TableQuery[Users]
+
+// Define an initial migration
+val migration1 = TableMigration(users)
+  .create
+  .addColumns(_.id, _.name)
+
+// Define a subsequent migration that adds a column
+class Users2(tag: Tag) extends Table[(Int, String, Option[String])](tag, "USERS") {
+  def id    = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name  = column[String]("NAME")
+  def email = column[Option[String]]("EMAIL")
+  def *     = (id, name, email)
+}
+val users2 = TableQuery[Users2]
+
+val migration2 = TableMigration(users2)
+  .addColumns(_.email)
+
+// Compose and run
+val db = Database.forURL("jdbc:h2:mem:test;DB_CLOSE_DELAY=-1", driver = "org.h2.Driver")
+db.run((migration1 & migration2)())
+```
+
+<Note>
+slick-migration-api does not include a built-in migration history tracker. You need to add your own version tracking (or a small wrapper) if you want to apply migrations incrementally in production.
+</Note>
+
+## Option 3: Scala Forklift
+
+[Scala Forklift](https://github.com/lastland/scala-forklift) is a type-safe migration tool that integrates directly with Slick's code generator. It applies migrations in order and automatically re-runs the Slick codegen after each migration, keeping your `Table` definitions in sync with the schema.
+
+Migrations can be written as either Slick `DBIOAction` values or plain SQL:
+
+```scala
+// A Slick-based migration using the generated Table types
+object Migration1 extends SlickMigration {
+  def apply() = DBIO.seq(
+    sqlu"""
+      CREATE TABLE users (
+        id    SERIAL PRIMARY KEY,
+        name  VARCHAR(255) NOT NULL
+      )
+    """
+  )
+}
+```
+
+Full examples including Play integration:
+- [Basic example](https://github.com/lastland/scala-forklift/tree/develop/example)
+- [Play + Slick + Forklift](https://github.com/lastland/play-slick-forklift-example)
+
+## Using Slick DDL for development
+
+Slick can generate and execute `CREATE TABLE` and `DROP TABLE` statements from your `Table` definitions via the `schema` API. This is convenient during development and for in-memory test databases, but it is **not** a migration system and should not be used in production.
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+class Users(tag: Tag) extends Table[(Int, String)](tag, "USERS") {
+  def id   = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name = column[String]("NAME")
+  def *    = (id, name)
+}
+val users = TableQuery[Users]
+
+val db = Database.forURL("jdbc:h2:mem:test;DB_CLOSE_DELAY=-1", driver = "org.h2.Driver")
+
+// Create the schema
+db.run(users.schema.create)
+
+// Inspect the generated DDL
+users.schema.createStatements.foreach(println)
+// CREATE TABLE "USERS" ("ID" INTEGER NOT NULL PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY,"NAME" VARCHAR(254) NOT NULL)
+
+// Combine schemas from multiple tables
+val schema = users.schema ++ orders.schema
+db.run(schema.create)
+
+// Drop everything (useful in test cleanup)
+db.run(schema.drop)
+```
+
+<Warning>
+`schema.create` and `schema.drop` do not track versions, check what has already been applied, or support rollbacks. Using them in a production migration workflow will lead to data loss. Use Flyway, slick-migration-api, or Scala Forklift instead.
+</Warning>

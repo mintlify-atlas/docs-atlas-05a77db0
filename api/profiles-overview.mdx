@@ -1,0 +1,176 @@
+---
+title: "Slick database profiles and profile system overview"
+description: "Learn how Slick's profile system abstracts database differences, the profile hierarchy from BasicProfile to JdbcProfile, and when to use each."
+---
+
+A Slick profile is a self-contained module that encapsulates everything Slick needs to communicate with a particular database: type mappings, SQL generation rules, DDL syntax, supported capabilities, and the API you import in your application code. Choosing the right profile and importing its `api` object is the first step in any Slick application.
+
+## What is a profile?
+
+Slick uses profiles to insulate application code from database-specific SQL dialects, type systems, and feature availability. Your table definitions, queries, and actions are written once against the profile abstraction; Slick translates them into the correct SQL at compile time and runtime.
+
+A profile exposes its full API through a single import:
+
+```scala
+import slick.jdbc.H2Profile.api._
+```
+
+This import brings in:
+
+- The `Database` factory and session types
+- Table and column definition helpers (`Tag`, `O.*`, `TableQuery`)
+- Implicit conversions for query operations and DBIO execution
+- Column type mappings for Scala ↔ JDBC conversions
+- The `Rep`, `Query`, and `DBIO` types
+
+---
+
+## Profile hierarchy
+
+Slick's profile types form an inheritance chain. Each level adds capabilities on top of the previous one.
+
+```mermaid
+graph TD
+  A[BasicProfile] --> B[RelationalProfile]
+  B --> C[SqlProfile]
+  C --> D[JdbcProfile]
+  D --> E[H2Profile]
+  D --> F[PostgresProfile]
+  D --> G[MySQLProfile]
+  D --> H[SQLiteProfile]
+  D --> I[SQLServerProfile]
+  D --> J[OracleProfile]
+  D --> K[DB2Profile]
+  D --> L[DerbyProfile]
+  D --> M[HsqldbProfile]
+```
+
+| Level | Description |
+|-------|-------------|
+| `BasicProfile` | Defines `Database`, `Session`, `SchemaDescription`, query and insert compilers, and the `api` entry point. |
+| `RelationalProfile` | Adds table definitions, column options, shaped queries, and relational DDL. |
+| `SqlProfile` | Adds SQL-specific capabilities and SQL string interpolation. |
+| `JdbcProfile` | Adds JDBC backend, `JdbcType[T]` column mappings, batch operations, `insertOrUpdate`, and full DDL support. |
+| Specific profiles | Implement database-specific SQL generation, type overrides, and capability declarations. |
+
+---
+
+## Available profiles
+
+<CardGroup cols={2}>
+  <Card title="H2Profile" icon="database">
+    **Import:** `slick.jdbc.H2Profile`
+
+    Embedded/in-memory database. The recommended choice for unit tests and development.
+  </Card>
+  <Card title="PostgresProfile" icon="database">
+    **Import:** `slick.jdbc.PostgresProfile`
+
+    Full PostgreSQL support including arrays, UUID, HStore, JSON, and range types via extension.
+  </Card>
+  <Card title="MySQLProfile" icon="database">
+    **Import:** `slick.jdbc.MySQLProfile`
+
+    MySQL and MariaDB. Note that `upsert` (insertOrUpdate) uses `INSERT ... ON DUPLICATE KEY UPDATE`.
+  </Card>
+  <Card title="SQLiteProfile" icon="database">
+    **Import:** `slick.jdbc.SQLiteProfile`
+
+    Lightweight embedded database. Suitable for mobile and desktop applications.
+  </Card>
+  <Card title="SQLServerProfile" icon="database">
+    **Import:** `slick.jdbc.SQLServerProfile`
+
+    Microsoft SQL Server. Requires the `mssql-jdbc` driver.
+  </Card>
+  <Card title="OracleProfile" icon="database">
+    **Import:** `slick.jdbc.OracleProfile`
+
+    Oracle Database. Requires the Oracle JDBC driver.
+  </Card>
+  <Card title="DB2Profile" icon="database">
+    **Import:** `slick.jdbc.DB2Profile`
+
+    IBM DB2. Requires the IBM JDBC driver.
+  </Card>
+  <Card title="DerbyProfile" icon="database">
+    **Import:** `slick.jdbc.DerbyProfile`
+
+    Apache Derby (a.k.a. JavaDB). Embedded and server modes supported.
+  </Card>
+  <Card title="HsqldbProfile" icon="database">
+    **Import:** `slick.jdbc.HsqldbProfile`
+
+    HyperSQL (HSQLDB). Popular alternative in-memory database for testing.
+  </Card>
+</CardGroup>
+
+---
+
+## Importing the profile API
+
+All application code that uses Slick should import the `api` object from the chosen profile. This single import provides every implicit and type alias you need.
+
+```scala
+// Pick your database
+import slick.jdbc.PostgresProfile.api._
+
+// Now use Database, TableQuery, Query, DBIO, etc.
+val db = Database.forConfig("mydb")
+```
+
+<Warning>
+  Import only one profile's `api` in a given scope. Importing multiple profile APIs in the same file causes implicit conflicts that can be difficult to diagnose.
+</Warning>
+
+---
+
+## Capability-based feature detection
+
+Each profile declares a `Set[Capability]` describing which optional features it supports. You can query capabilities at runtime to branch on unsupported features:
+
+```scala
+import slick.jdbc.H2Profile
+import slick.jdbc.JdbcCapabilities
+
+val supportsUpsert = H2Profile.capabilities.contains(JdbcCapabilities.insertOrUpdate)
+```
+
+Slick uses capabilities internally to enable or disable features in query compilation. The capability system means that new features can be added without breaking profiles that do not support them.
+
+---
+
+## Multi-database applications
+
+When you need to support multiple databases from the same codebase, abstract over the profile type using a trait or a constructor parameter:
+
+```scala
+trait DatabaseLayer {
+  val profile: slick.jdbc.JdbcProfile
+  import profile.api._
+
+  class Users(tag: Tag) extends Table[(Int, String)](tag, "USERS") {
+    def id   = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+    def name = column[String]("NAME")
+    def *    = (id, name)
+  }
+
+  val users = TableQuery[Users]
+}
+
+// Instantiate with H2 for tests
+object TestLayer extends DatabaseLayer {
+  val profile = slick.jdbc.H2Profile
+}
+
+// Instantiate with Postgres for production
+object ProdLayer extends DatabaseLayer {
+  val profile = slick.jdbc.PostgresProfile
+}
+```
+
+<Tip>
+  The `import profile.api._` line inside the trait is key. It ensures all table definitions and queries are compiled against the abstract profile, not a concrete one.
+</Tip>
+
+When using `Database.forConfig`, you can also configure the profile through Typesafe Config and load it via `DatabaseConfig.forConfig[JdbcProfile]("mydb")`, which reads the profile class name from the configuration file. This avoids hard-coding the profile in application code entirely.

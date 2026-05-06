@@ -1,81 +1,246 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Quickstart: add Slick and run your first database query"
+description: "Learn how to add Slick to a Scala project, configure a database connection, define a schema, and run your first type-safe query in five steps."
 ---
 
-## Get started in three steps
+This guide walks you through setting up Slick in a new Scala project and running your first type-safe queries against an in-memory H2 database. No external database installation is required.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Add Slick to your build">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Add Slick and its dependencies to your build file. The `slick-hikaricp` module provides HikariCP connection pooling — recommended for production databases. The `slf4j-nop` binding discards log output; replace it with Logback or another SLF4J implementation if you want query logging.
 
-### Step 2: Deploy your changes
+<CodeGroup>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+```scala build.sbt
+libraryDependencies ++= Seq(
+  "com.typesafe.slick" %% "slick"          % "3.6.1",
+  "com.typesafe.slick" %% "slick-hikaricp" % "3.6.1",
+  "org.slf4j"           % "slf4j-nop"      % "1.7.26",
+  "com.h2database"      % "h2"             % "1.4.200"
+)
+```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```xml pom.xml
+<!-- Use the _2.13 suffix to match your Scala version -->
+<dependencies>
+  <dependency>
+    <groupId>com.typesafe.slick</groupId>
+    <artifactId>slick_2.13</artifactId>
+    <version>3.6.1</version>
+  </dependency>
+  <dependency>
+    <groupId>com.typesafe.slick</groupId>
+    <artifactId>slick-hikaricp_2.13</artifactId>
+    <version>3.6.1</version>
+  </dependency>
+  <dependency>
+    <groupId>org.slf4j</groupId>
+    <artifactId>slf4j-nop</artifactId>
+    <version>1.7.26</version>
+  </dependency>
+  <dependency>
+    <groupId>com.h2database</groupId>
+    <artifactId>h2</artifactId>
+    <version>1.4.200</version>
+  </dependency>
+</dependencies>
+```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+</CodeGroup>
 
-### Step 3: Go live
+</Step>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+<Step title="Import the database profile">
+
+Each database has a corresponding profile that provides SQL generation and type mappings. Import the `api` object from the profile for the database you are using. This single import brings in everything commonly needed: `Table`, `TableQuery`, `column`, `DBIO`, `Database`, and all query operators.
+
+```scala
+// Use H2Profile to connect to an H2 database
+import slick.jdbc.H2Profile.api._
+```
+
+<Note>
+  To switch databases, change only this import. For example, use `slick.jdbc.PostgresProfile.api._` for PostgreSQL. See [Supported databases](/supported-databases) for the full list of available profiles.
+</Note>
+
+</Step>
+
+<Step title="Configure the database connection">
+
+Create an `application.conf` file at `src/main/resources/application.conf`. Slick reads this with Typesafe Config, the same configuration system used by Play and Akka.
+
+```hocon src/main/resources/application.conf
+h2mem1 = {
+  url               = "jdbc:h2:mem:test1"
+  driver            = org.h2.Driver
+  connectionPool    = disabled
+  keepAliveConnection = true
+}
+```
+
+The `keepAliveConnection` option holds an open connection for the lifetime of the `Database` object, preventing the in-memory database from being dropped between operations.
+
+In your application, load this config with:
+
+```scala
+import scala.concurrent.Await
+import scala.concurrent.duration.Duration
+import scala.concurrent.ExecutionContext.Implicits.global
+
+val db = Database.forConfig("h2mem1")
+try {
+  // ... run actions here
+} finally db.close
+```
+
+<Warning>
+  Do not create a new `Database` object per request. A single instance manages the thread pool and connection pool for the entire lifetime of your application. Always call `db.close` when your application shuts down.
+</Warning>
+
+</Step>
+
+<Step title="Define a table schema">
+
+Describe your database tables using Scala classes that extend `Table`. Each column is declared with its Scala type, and the `*` projection defines the default shape for reads and writes.
+
+```scala
+// Definition of the SUPPLIERS table
+class Suppliers(tag: Tag)
+    extends Table[(Int, String, String, String, String, String)](tag, "SUPPLIERS") {
+  def id     = column[Int]("SUP_ID", O.PrimaryKey)
+  def name   = column[String]("SUP_NAME")
+  def street = column[String]("STREET")
+  def city   = column[String]("CITY")
+  def state  = column[String]("STATE")
+  def zip    = column[String]("ZIP")
+  def *      = (id, name, street, city, state, zip)
+}
+val suppliers = TableQuery[Suppliers]
+
+// Definition of the COFFEES table
+class Coffees(tag: Tag)
+    extends Table[(String, Int, Double, Int, Int)](tag, "COFFEES") {
+  def name   = column[String]("COF_NAME", O.PrimaryKey)
+  def supID  = column[Int]("SUP_ID")
+  def price  = column[Double]("PRICE")
+  def sales  = column[Int]("SALES")
+  def total  = column[Int]("TOTAL")
+  def *      = (name, supID, price, sales, total)
+  // A reified foreign key relation that can be navigated to create a join
+  def supplier = foreignKey("SUP_FK", supID, suppliers)(_.id)
+}
+val coffees = TableQuery[Coffees]
+```
+
+You can also map to a case class using `mapTo`:
+
+```scala
+final case class Coffee(name: String, price: Double)
+
+class Coffees(tag: Tag) extends Table[Coffee](tag, "COFFEES") {
+  def name  = column[String]("NAME")
+  def price = column[Double]("PRICE")
+  def *     = (name, price).mapTo[Coffee]
+}
+```
+
+</Step>
+
+<Step title="Create tables, insert data, and run queries">
+
+Database operations in Slick are represented as `DBIOAction` values (or `DBIO[T]` for short). You compose them with `DBIO.seq`, `flatMap`, and `for` comprehensions, then execute the result with `db.run(...)`.
+
+**Create schema and insert data:**
+
+```scala
+val setup = DBIO.seq(
+  // Create the tables, including primary and foreign keys
+  (suppliers.schema ++ coffees.schema).create,
+
+  // Insert some suppliers
+  suppliers += (101, "Acme, Inc.",      "99 Market Street", "Groundsville", "CA", "95199"),
+  suppliers += (49,  "Superior Coffee", "1 Party Place",    "Mendocino",    "CA", "95460"),
+  suppliers += (150, "The High Ground", "100 Coffee Lane",  "Meadows",      "CA", "93966"),
+
+  // Batch insert coffees
+  // Equivalent SQL: INSERT INTO COFFEES(COF_NAME, SUP_ID, PRICE, SALES, TOTAL) VALUES (?,?,?,?,?)
+  coffees ++= Seq(
+    ("Colombian",          101,  7.99, 0, 0),
+    ("French_Roast",        49,  8.99, 0, 0),
+    ("Espresso",           150,  9.99, 0, 0),
+    ("Colombian_Decaf",    101,  8.99, 0, 0),
+    ("French_Roast_Decaf",  49,  9.99, 0, 0)
+  )
+)
+
+val setupFuture = db.run(setup)
+```
+
+**Query all rows:**
+
+```scala
+// SELECT COF_NAME, SUP_ID, PRICE, SALES, TOTAL FROM COFFEES
+db.run(coffees.result).map(_.foreach {
+  case (name, supID, price, sales, total) =>
+    println(s"$name\t$supID\t$price\t$sales\t$total")
+})
+```
+
+**Filter and join:**
+
+```scala
+// Coffees costing less than $9.00, joined with their supplier names
+// Equivalent SQL: SELECT c.COF_NAME, s.SUP_NAME FROM COFFEES c, SUPPLIERS s
+//                 WHERE c.PRICE < 9.0 AND s.SUP_ID = c.SUP_ID
+val q = for {
+  c <- coffees if c.price < 9.0
+  s <- suppliers if s.id === c.supID
+} yield (c.name, s.name)
+
+db.run(q.result).map(_.foreach { case (coffee, supplier) =>
+  println(s"$coffee supplied by $supplier")
+})
+```
+
+<Note>
+  Use `===` instead of `==` for equality comparisons in Slick queries. The standard `==` operator is defined on `Any` with incompatible semantics. Similarly, use `=!=` for inequality, while `<`, `<=`, `>=`, and `>` work as normal.
+</Note>
+
+**Use a foreign key join:**
+
+```scala
+// Navigate the foreign key defined on the Coffees table
+val q2 = for {
+  c <- coffees if c.price < 9.0
+  s <- c.supplier
+} yield (c.name, s.name)
+```
+
+**Wait for results in a standalone app:**
+
+```scala
+Await.result(db.run(q2.result), Duration.Inf)
+```
+
+</Step>
+
+</Steps>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Define schemas" icon="table" href="/schemas">
+    Column options, primary keys, foreign keys, indexes, and case class mappings.
+  </Card>
+  <Card title="Write queries" icon="magnifying-glass" href="/queries">
+    Filtering, sorting, aggregation, joins, and compiled queries.
+  </Card>
+  <Card title="Database I/O actions" icon="bolt" href="/dbio-actions">
+    Sequencing, transactions, streaming, and effect tracking.
+  </Card>
+  <Card title="Supported databases" icon="database" href="/supported-databases">
+    Profiles and JDBC drivers for PostgreSQL, MySQL, Oracle, and more.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

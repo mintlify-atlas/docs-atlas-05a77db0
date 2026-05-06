@@ -1,0 +1,218 @@
+---
+title: "Plain SQL queries using Slick string interpolation"
+description: "Use Slick's sql, sqlu, and tsql interpolators to write raw SQL with type-safe parameter binding, custom result types, and SQL injection protection."
+---
+
+Slick's type-safe query DSL covers the vast majority of database operations, but there are times when you need to write SQL directly—complex database-specific queries, stored procedure calls, or SQL that the lifted embedding cannot yet express. Plain SQL in Slick is not a raw string escape hatch: it gives you the full `DBIOAction` model, safe parameterisation via bind variables, and optional compile-time checking, all through Scala string interpolation.
+
+## When to use Plain SQL
+
+<CardGroup cols={2}>
+  <Card title="Complex queries">
+    Queries that use database-specific SQL syntax, window functions, CTEs, or other constructs not yet modelled in Slick's DSL.
+  </Card>
+  <Card title="Stored procedures">
+    Calling stored procedures or functions that require non-standard invocation syntax.
+  </Card>
+  <Card title="Dynamic SQL">
+    Situations where the SQL structure itself is determined at runtime and cannot be expressed as a static type-safe query.
+  </Card>
+  <Card title="Migration scripts">
+    One-off DDL or data migration statements where the lifted embedding would be over-engineered.
+  </Card>
+</CardGroup>
+
+All Plain SQL queries produce a `DBIOAction` and can be composed and executed exactly like any other Slick action.
+
+## Importing the interpolators
+
+The `sql`, `sqlu`, and `tsql` interpolators are available through the standard profile API import:
+
+```scala
+import slick.jdbc.H2Profile.api.*
+```
+
+## sqlu — DML statements
+
+Use `sqlu` for statements that return a row count (`INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, etc.). The result type is `DBIO[Int]`.
+
+```scala
+def createCoffees: DBIO[Int] =
+  sqlu"""CREATE TABLE coffees(
+    name    VARCHAR NOT NULL,
+    sup_id  INT NOT NULL,
+    price   DOUBLE NOT NULL,
+    sales   INT NOT NULL,
+    total   INT NOT NULL,
+    FOREIGN KEY(sup_id) REFERENCES suppliers(id))"""
+
+def createSuppliers: DBIO[Int] =
+  sqlu"""CREATE TABLE suppliers(
+    id     INT NOT NULL PRIMARY KEY,
+    name   VARCHAR NOT NULL,
+    street VARCHAR NOT NULL,
+    city   VARCHAR NOT NULL,
+    state  VARCHAR NOT NULL,
+    zip    VARCHAR NOT NULL)"""
+
+def insertSuppliers: DBIO[Unit] = DBIO.seq(
+  sqlu"INSERT INTO suppliers VALUES(101, 'Acme, Inc.', '99 Market Street', 'Groundsville', 'CA', '95199')",
+  sqlu"INSERT INTO suppliers VALUES(49,  'Superior Coffee', '1 Party Place', 'Mendocino', 'CA', '95460')",
+  sqlu"INSERT INTO suppliers VALUES(150, 'The High Ground', '100 Coffee Lane', 'Meadows', 'CA', '93966')"
+)
+```
+
+## Parameterised queries and SQL injection protection
+
+Any Scala variable or expression interpolated with `$` is turned into a **bind variable** in the generated SQL. It is never spliced directly into the query string, so SQL injection is not possible:
+
+```scala
+case class Coffee(name: String, supID: Int, price: Double, sales: Int, total: Int)
+
+def insert(c: Coffee): DBIO[Int] =
+  sqlu"insert into coffees values (${c.name}, ${c.supID}, ${c.price}, ${c.sales}, ${c.total})"
+```
+
+The SQL statement sent to the database is always:
+
+```sql
+insert into coffees values (?, ?, ?, ?, ?)
+```
+
+## sql — SELECT queries
+
+Use the `sql` interpolator for queries that return a result set. Append `.as[T]` to specify the row type:
+
+```scala
+def namesByPrice(price: Double): DBIO[Seq[(String, String)]] =
+  sql"""select c.name, s.name
+        from coffees c, suppliers s
+        where c.price < $price and s.id = c.sup_id""".as[(String, String)]
+```
+
+The `.as` call takes an implicit `GetResult[T]` that knows how to extract `T` from a JDBC `ResultSet`. Slick provides built-in `GetResult` instances for all standard JDBC types, their `Option` variants, and tuples of supported types.
+
+## GetResult — custom result types
+
+For non-standard row types, define a `GetResult[T]` instance. `GetResult[T]` wraps a function `PositionedResult => T`.
+
+<Tabs>
+  <Tab title="Explicit position methods">
+    Use typed `getInt`, `getString`, etc., to read columns in order:
+
+    ```scala
+    case class Supplier(id: Int, name: String, street: String,
+                        city: String, state: String, zip: String)
+
+    implicit val getSupplierResult: GetResult[Supplier] =
+      GetResult(r => Supplier(
+        r.nextInt(), r.nextString(), r.nextString(),
+        r.nextString(), r.nextString(), r.nextString()
+      ))
+    ```
+  </Tab>
+  <Tab title="<< shortcut">
+    Use `<<` to let the compiler infer the column type from the constructor parameter:
+
+    ```scala
+    case class Coffee(name: String, supID: Int, price: Double, sales: Int, total: Int)
+
+    implicit val getCoffeeResult: GetResult[Coffee] =
+      GetResult(r => Coffee(r.<<, r.<<, r.<<, r.<<, r.<<))
+    ```
+  </Tab>
+</Tabs>
+
+Once the implicit is in scope, use the custom type with `.as`:
+
+```scala
+sql"SELECT * FROM coffees".as[Coffee]
+// DBIO[Seq[Coffee]]
+
+sql"select * from suppliers where id = $id".as[Supplier]
+// DBIO[Seq[Supplier]]
+```
+
+## Splicing literal values with #$
+
+While `$` always produces a bind variable, `#$` **splices the value directly into the SQL string** as a literal. Use this for values that cannot be parameterised—table names, column names, or dynamically generated SQL fragments—but be aware that you are responsible for preventing injection when using `#$`:
+
+```scala
+val table = "coffees"
+sql"select * from #$table where name = $name".as[Coffee].headOption
+// The table name is spliced literally; $name remains a bind variable.
+```
+
+## Concatenating SQL fragments
+
+Partial SQL statements can be combined at runtime with the `concat` method:
+
+```scala
+def coffeesByName(name: Option[String]): DBIO[Seq[Coffee]] =
+  (sql"select * from coffees where " concat
+    name.fold(sql"true")(n => sql"name = $n")).as[Coffee]
+```
+
+## Composing actions with DBIO.sequence
+
+When you have a `Seq[DBIO[T]]` and need a `DBIO[Seq[T]]` (preserving all results), use `DBIO.sequence`:
+
+```scala
+val inserts: Seq[DBIO[Int]] = Seq(
+  Coffee("Colombian",        101, 7.99, 0, 0),
+  Coffee("French_Roast",      49, 8.99, 0, 0),
+  Coffee("Espresso",         150, 9.99, 0, 0),
+  Coffee("Colombian_Decaf",  101, 8.99, 0, 0),
+  Coffee("French_Roast_Decaf", 49, 9.99, 0, 0)
+).map(insert)
+
+val combined: DBIO[Seq[Int]] = DBIO.sequence(inserts)
+val totalRows: DBIO[Int]     = combined.map(_.sum)
+```
+
+<Note>
+`DBIO.seq` (lowercase) runs a varargs sequence and discards all return values. `DBIO.sequence` turns a `Seq[DBIO[T]]` into a `DBIO[Seq[T]]`, preserving every result. Use `DBIO.sequence` when you need the individual counts.
+</Note>
+
+## tsql — compile-time checked SQL
+
+The `tsql` interpolator validates your SQL statement and result types against a live database **at compile time**. Unlike `sql`, it produces a typed `DBIOAction` directly without requiring a `.as` call:
+
+```scala
+@StaticDatabaseConfig("file:src/main/resources/application.conf#tsql")
+object TypedSQL extends App {
+  def getSuppliers(id: Int): DBIO[Seq[(Int, String, String, String, String, String)]] =
+    tsql"select * from suppliers where id > $id"
+}
+```
+
+The `@StaticDatabaseConfig` annotation points to a configuration section that provides the database connection at compile time. This is typically a relative `file:` URL so that the configuration is on the compiler's classpath.
+
+<Warning>
+The `file:` URL in `@StaticDatabaseConfig` must be on the **compiler's** classpath, not just the runtime classpath. Depending on your build tool this can be tricky to arrange; it is usually easiest to use a `file:` path relative to the project root rather than a classpath resource URL.
+</Warning>
+
+You can retrieve the statically configured `DatabaseConfig` at runtime as well, giving you both the Slick profile and the `Database`:
+
+```scala
+val dc = DatabaseConfig.forAnnotation[JdbcProfile]
+import dc.profile.api._
+val db = dc.db
+```
+
+## Combining Plain SQL with regular Slick queries
+
+Plain SQL actions and type-safe query actions are both `DBIOAction` values. You can sequence them freely with `DBIO.seq`, `andThen`, `flatMap`, and `transactionally`:
+
+```scala
+val setup = DBIO.seq(
+  createSuppliers,  // sqlu Plain SQL DDL
+  createCoffees,    // sqlu Plain SQL DDL
+  insertSuppliers   // sqlu Plain SQL DML
+)
+
+val typeSafeQuery = coffees.filter(_.price > 8.0).result  // lifted embedding
+
+val combined = (setup andThen typeSafeQuery).transactionally
+val result: Future[Seq[(String, Int, Double, Int, Int)]] = db.run(combined)
+```

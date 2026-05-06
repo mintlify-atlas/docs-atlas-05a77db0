@@ -1,0 +1,309 @@
+---
+title: "Table class and schema definition complete reference"
+description: "Reference for Slick's Table class, column definitions, column options, foreign keys, indexes, DDL actions, and the TableQuery interface."
+---
+
+Schema definitions in Slick are written as Scala classes that extend `Table[T]`. Each column is declared with the `column` method, and the `*` projection tells Slick how to map between database rows and Scala values. Slick derives DDL from these definitions and can create or drop the schema at runtime.
+
+## Table[T]
+
+```scala
+abstract class Table[T](val tableTag: Tag, val tableName: String)
+```
+
+Extend `Table[T]` to define a database table, where `T` is the Scala type that each row maps to. The `tag` parameter is provided by `TableQuery` and should always be forwarded to the superclass.
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+class Users(tag: Tag) extends Table[(Int, String)](tag, "USERS") {
+  def id   = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name = column[String]("NAME")
+  def *    = (id, name)
+}
+```
+
+For tables with many columns, mapping to a case class with `mapTo` is more readable:
+
+```scala
+case class User(id: Int, name: String, email: String)
+
+class Users(tag: Tag) extends Table[User](tag, "USERS") {
+  def id    = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name  = column[String]("NAME")
+  def email = column[String]("EMAIL")
+  def *     = (id, name, email).mapTo[User]
+}
+```
+
+---
+
+## column
+
+```scala
+def column[T](name: String, options: ColumnOption[T]*): Rep[T]
+```
+
+Declares a single column. The type parameter `T` determines the Scala type. Slick maps it to the appropriate JDBC type via an implicit `JdbcType[T]`.
+
+<ParamField path="body.name" type="String" required>
+  The SQL column name as it appears in the database.
+</ParamField>
+
+<ParamField path="body.options" type="ColumnOption[T]*">
+  Zero or more column options. See the `O.*` section below.
+</ParamField>
+
+```scala
+def id    = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+def score = column[Option[Double]]("SCORE")     // nullable column
+def code  = column[String]("CODE", O.Length(10, varying = false))
+```
+
+---
+
+## Column options (O.*)
+
+Column options are imported as `O` from the profile API (e.g., `H2Profile.api._`).
+
+<ParamField path="body.O.PrimaryKey" type="ColumnOption">
+  Marks the column as the table's primary key. Generates `PRIMARY KEY` in DDL. Use `primaryKey(name, columns)` for composite primary keys.
+</ParamField>
+
+<ParamField path="body.O.AutoInc" type="ColumnOption">
+  Marks the column as auto-incrementing. Generates `AUTO_INCREMENT` or the database equivalent. Slick excludes `AutoInc` columns from `INSERT` statements by default.
+</ParamField>
+
+<ParamField path="body.O.Default" type="ColumnOption[T]">
+  Sets a default value for the column. Used in DDL generation and by Slick when the column is omitted from an insert.
+
+  ```scala
+  def active = column[Boolean]("ACTIVE", O.Default(true))
+  ```
+</ParamField>
+
+<ParamField path="body.O.Unique" type="ColumnOption">
+  Adds a `UNIQUE` constraint on the column in DDL.
+</ParamField>
+
+<ParamField path="body.O.Length" type="ColumnOption[String]">
+  Specifies the column length. `varying = true` maps to `VARCHAR(n)`; `varying = false` maps to `CHAR(n)`.
+
+  ```scala
+  def code = column[String]("CODE", O.Length(5, varying = false))
+  ```
+</ParamField>
+
+<ParamField path="body.O.SqlType" type="ColumnOption[T]">
+  Overrides the SQL type used in DDL generation with a raw SQL type string. Use when you need a database-specific type that Slick does not infer automatically.
+
+  ```scala
+  def payload = column[String]("PAYLOAD", O.SqlType("TEXT"))
+  ```
+</ParamField>
+
+---
+
+## Default projection (`*`)
+
+```scala
+def * : ProvenShape[T]
+```
+
+The `*` method defines the default projection — the mapping between a database row and the Scala type `T`. It must produce a `ProvenShape[T]`, which is provided automatically when you use `<>` or `mapTo`.
+
+### mapTo
+
+```scala
+// Macro-generated implicit conversion
+(col1, col2, ...).mapTo[CaseClass]
+```
+
+`mapTo` is a macro that generates `apply` / `unapply` bindings for a case class from a tuple of columns. The tuple order must match the case class constructor parameter order.
+
+```scala
+def * = (id, name, email).mapTo[User]
+```
+
+<Note>
+  `mapTo` requires that the case class has a companion object with `apply` and `unapply`. Standard case classes satisfy this automatically.
+</Note>
+
+---
+
+## Foreign keys
+
+```scala
+def foreignKey[P, PU, TT <: AbstractTable[_], U](
+  name: String,
+  sourceColumn: P,
+  targetTable: TableQuery[TT]
+)(
+  targetColumn: TT => P,
+  onUpdate: ForeignKeyAction = ForeignKeyAction.NoAction,
+  onDelete: ForeignKeyAction = ForeignKeyAction.NoAction
+)(implicit shape: Shape[_ <: FlatShapeLevel, P, PU, _]): ForeignKeyQuery[TT, U]
+```
+
+Declares a foreign key constraint that is included in DDL. The constraint is named `name` and references `targetColumn` on `targetTable`.
+
+```scala
+class Orders(tag: Tag) extends Table[(Int, Int, String)](tag, "ORDERS") {
+  def id     = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def userId = column[Int]("USER_ID")
+  def item   = column[String]("ITEM")
+  def *      = (id, userId, item)
+
+  def userFk = foreignKey("FK_ORDER_USER", userId, users)(
+    _.id,
+    onUpdate = ForeignKeyAction.Restrict,
+    onDelete = ForeignKeyAction.Cascade
+  )
+}
+```
+
+<ParamField path="body.name" type="String" required>
+  Constraint name used in DDL.
+</ParamField>
+
+<ParamField path="body.sourceColumn" type="P" required>
+  Column(s) in this table that form the foreign key.
+</ParamField>
+
+<ParamField path="body.targetTable" type="TableQuery[TT]" required>
+  The referenced table.
+</ParamField>
+
+<ParamField path="body.targetColumn" type="TT => P" required>
+  Function selecting the referenced column(s) in the target table.
+</ParamField>
+
+<ParamField path="body.onUpdate" type="ForeignKeyAction" default="NoAction">
+  Action to take when the referenced key is updated. Options: `NoAction`, `Restrict`, `Cascade`, `SetNull`, `SetDefault`.
+</ParamField>
+
+<ParamField path="body.onDelete" type="ForeignKeyAction" default="NoAction">
+  Action to take when the referenced row is deleted. Same options as `onUpdate`.
+</ParamField>
+
+---
+
+## Indexes
+
+```scala
+def index(name: String, on: T, unique: Boolean = false): Index
+```
+
+Declares a database index. Use `unique = true` to create a unique index.
+
+```scala
+def emailIndex = index("IDX_USER_EMAIL", email, unique = true)
+def nameIndex  = index("IDX_USER_NAME", name)
+```
+
+---
+
+## Compound primary key
+
+```scala
+def primaryKey(name: String, on: T): PrimaryKey
+```
+
+Declares a multi-column primary key when a single `O.PrimaryKey` column option is not sufficient.
+
+```scala
+class UserRoles(tag: Tag) extends Table[(Int, String)](tag, "USER_ROLES") {
+  def userId = column[Int]("USER_ID")
+  def role   = column[String]("ROLE")
+  def *      = (userId, role)
+  def pk     = primaryKey("PK_USER_ROLES", (userId, role))
+}
+```
+
+---
+
+## TableQuery
+
+```scala
+object TableQuery {
+  def apply[E <: AbstractTable[_]](cons: Tag => E): TableQuery[E]
+}
+```
+
+`TableQuery[T]` is the entry point for all queries on a table. It is also used to reference the table in foreign key definitions and DDL.
+
+```scala
+val users  = TableQuery[Users]
+val orders = TableQuery[Orders]
+```
+
+`TableQuery` extends `Query`, so all query combinators (`filter`, `map`, `join`, etc.) are available directly on it.
+
+---
+
+## Schema (DDL)
+
+```scala
+// Extension method on TableQuery
+def schema: SchemaDescription
+```
+
+`schema` returns a `SchemaDescription` containing the DDL statements to create and drop the table and its associated constraints and indexes.
+
+### DDL actions
+
+<ParamField path="body.schema.create" type="DBIO[Unit]">
+  Executes `CREATE TABLE` (and indexes, sequences where applicable).
+
+  ```scala
+  db.run(users.schema.create)
+  ```
+</ParamField>
+
+<ParamField path="body.schema.drop" type="DBIO[Unit]">
+  Executes `DROP TABLE`.
+</ParamField>
+
+<ParamField path="body.schema.createIfNotExists" type="DBIO[Unit]">
+  Executes `CREATE TABLE IF NOT EXISTS`. Not supported by all databases; check profile capabilities.
+</ParamField>
+
+<ParamField path="body.schema.dropIfExists" type="DBIO[Unit]">
+  Executes `DROP TABLE IF EXISTS`. Not supported by all databases.
+</ParamField>
+
+<ParamField path="body.schema.truncate" type="DBIO[Unit]">
+  Executes `TRUNCATE TABLE`. Not supported by all databases.
+</ParamField>
+
+### Combining schemas
+
+Use `++` to combine `SchemaDescription` values so that Slick can handle circular dependencies (e.g., mutual foreign keys) and create/drop tables in the correct order.
+
+```scala
+val schema = users.schema ++ orders.schema ++ products.schema
+
+db.run(schema.create)
+db.run(schema.drop)
+```
+
+<CodeGroup>
+
+```scala single table setup
+db.run(users.schema.create)
+```
+
+```scala multi-table setup
+val allSchema = users.schema ++ orders.schema ++ lineItems.schema
+db.run(allSchema.create)
+```
+
+```scala teardown
+db.run(allSchema.drop)
+```
+
+</CodeGroup>
+
+<Tip>
+  During tests, use `schema.createIfNotExists` and `schema.dropIfExists` to make setup and teardown idempotent without checking whether the tables exist first.
+</Tip>

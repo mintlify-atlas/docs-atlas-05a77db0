@@ -1,0 +1,222 @@
+---
+title: "Configuring database connections in Slick projects"
+description: "Connect Slick to PostgreSQL, MySQL, H2, and other databases using Typesafe Config, JDBC URLs, or DataSource objects with connection options."
+---
+
+Slick requires a `Database` object to manage the connection to your database. This object encapsulates the connection configuration and owns the underlying thread pool that executes asynchronous database actions. You should create exactly one `Database` per database in your application and share it for the lifetime of the process.
+
+## Factory methods
+
+Slick provides three primary ways to create a `Database` object:
+
+<CardGroup cols={3}>
+  <Card title="Database.forConfig" icon="file-text">
+    Load configuration from `application.conf` using a path key. The preferred approach for most applications.
+  </Card>
+  <Card title="Database.forURL" icon="link">
+    Pass a JDBC URL directly. Useful for simple scripts, testing, or when you want to avoid a config file.
+  </Card>
+  <Card title="Database.forDataSource" icon="database">
+    Wrap an existing `javax.sql.DataSource`. Use this to plug Slick into a DataSource provided by your framework.
+  </Card>
+</CardGroup>
+
+## Database.forConfig
+
+`Database.forConfig(path)` reads connection settings from `application.conf` at the given key. This is the preferred method because it keeps connection details out of code, supports environment-specific overrides, and integrates cleanly with Play and Akka.
+
+```scala scala
+val db = Database.forConfig("mydb")
+```
+
+The string `"mydb"` is the top-level key in `application.conf` that contains the connection block. Slick reads that block and creates the connection pool and thread pool automatically.
+
+<Warning>
+Always call `db.close()` when the application shuts down. The `Database` object holds a thread pool and, when using HikariCP, a pool of live JDBC connections. Failing to close it will leak threads and connections.
+</Warning>
+
+### Configuration examples
+
+<Tabs>
+  <Tab title="H2 in-memory">
+    H2 in-memory is the simplest setup and requires no external database. It is ideal for unit tests and local development.
+
+    ```hocon application.conf
+    h2mem1 = {
+      url = "jdbc:h2:mem:test1"
+      driver = org.h2.Driver
+      connectionPool = disabled
+      keepAliveConnection = true
+    }
+    ```
+
+    ```scala scala
+    val db = Database.forConfig("h2mem1")
+    ```
+
+    `keepAliveConnection = true` prevents H2 from dropping the in-memory database when no connections are active.
+  </Tab>
+  <Tab title="PostgreSQL">
+    PostgreSQL with HikariCP uses the `PGSimpleDataSource` and requires the `slick-hikaricp` and `postgresql` dependencies.
+
+    ```hocon application.conf
+    mydb = {
+      connectionPool     = "HikariCP"
+      dataSourceClass    = "org.postgresql.ds.PGSimpleDataSource"
+      properties = {
+        serverName   = "localhost"
+        portNumber   = "5432"
+        databaseName = "mydb"
+        user         = "postgres"
+        password     = "postgres"
+      }
+      numThreads = 10
+    }
+    ```
+
+    ```scala sbt
+    libraryDependencies ++= Seq(
+      "com.typesafe.slick" %% "slick"          % "3.6.0",
+      "com.typesafe.slick" %% "slick-hikaricp" % "3.6.0",
+      "org.postgresql"      % "postgresql"      % "42.7.3"
+    )
+    ```
+  </Tab>
+  <Tab title="MySQL">
+    MySQL without a connection pool — suitable for simple applications or when your framework manages the pool externally.
+
+    ```hocon application.conf
+    mydb = {
+      driver         = "com.mysql.cj.jdbc.Driver"
+      url            = "jdbc:mysql://127.0.0.1:3306/mydb?serverTimezone=UTC"
+      user           = "user"
+      password       = "pass"
+      connectionPool = disabled
+    }
+    ```
+
+    ```scala sbt
+    libraryDependencies += "com.mysql" % "mysql-connector-j" % "8.0.33"
+    ```
+  </Tab>
+</Tabs>
+
+## Database.forURL
+
+Pass a JDBC URL and driver class name directly. Slick creates a minimal `DriverDataSource` and an `AsyncExecutor` thread pool.
+
+```scala scala
+val db = Database.forURL(
+  "jdbc:h2:mem:test1;DB_CLOSE_DELAY=-1",
+  driver = "org.h2.Driver"
+)
+```
+
+`DB_CLOSE_DELAY=-1` is an H2-specific option that keeps the in-memory database alive until the JVM exits.
+
+To control the thread pool size when using `forURL`, pass a custom `AsyncExecutor`:
+
+```scala scala
+import slick.util.AsyncExecutor
+
+val db = Database.forURL(
+  "jdbc:h2:mem:test1;DB_CLOSE_DELAY=-1",
+  driver   = "org.h2.Driver",
+  executor = AsyncExecutor("test1", numThreads = 10, queueSize = 1000)
+)
+```
+
+## Database.forDataSource
+
+If your application framework (Play, Spring, etc.) already manages a connection pool, wrap its `DataSource` with Slick. You must provide the pool size so Slick can size its thread pool correctly.
+
+```scala scala
+val db = Database.forDataSource(
+  dataSource: javax.sql.DataSource,
+  maxConnections = Some(poolSize)
+)
+```
+
+<Note>
+Always pass the correct pool size. If the pool has a maximum of 10 connections, pass `Some(10)`. Slick uses this value to size its async executor thread pool.
+</Note>
+
+## Using a Database URL
+
+Platforms such as Heroku expose the connection string as a `DATABASE_URL` environment variable in the form `vendor://user:password@host:port/db`. Use `DatabaseUrlDataSource` to consume it:
+
+```hocon application.conf
+databaseUrl {
+  dataSourceClass = "slick.jdbc.DatabaseUrlDataSource"
+  properties = {
+    driver = "org.postgresql.Driver"
+    url    = "postgres://user:pass@host/dbname"
+  }
+}
+```
+
+If the `DATABASE_URL` environment variable is set, you can omit the `url` property entirely and Slick will read it automatically. You can also reference a custom variable:
+
+```hocon application.conf
+databaseUrl {
+  dataSourceClass = "slick.jdbc.DatabaseUrlDataSource"
+  properties = {
+    driver = "org.postgresql.Driver"
+    url    = ${?MY_DATABASE_URL}
+  }
+}
+```
+
+## Key configuration options
+
+<AccordionGroup>
+  <Accordion title="Connection identity">
+    <ParamField path="url" type="string">
+      JDBC connection URL. Format depends on the database driver, e.g. `jdbc:postgresql://host:5432/dbname`.
+    </ParamField>
+    <ParamField path="driver" type="string">
+      Fully-qualified JDBC driver class name, e.g. `org.postgresql.Driver`. Used with `url`-based configuration.
+    </ParamField>
+    <ParamField path="dataSourceClass" type="string">
+      Fully-qualified DataSource class name. Alternative to `driver`; used for datasource-based configuration (e.g. `org.postgresql.ds.PGSimpleDataSource`).
+    </ParamField>
+    <ParamField path="user" type="string">
+      Database username.
+    </ParamField>
+    <ParamField path="password" type="string">
+      Database password.
+    </ParamField>
+  </Accordion>
+  <Accordion title="Thread pool and concurrency">
+    <ParamField path="numThreads" type="number" default="20">
+      Number of threads in the async executor pool. This is the primary tuning parameter and should match your connection pool's maximum size.
+    </ParamField>
+    <ParamField path="maxConnections" type="number" default="numThreads">
+      Maximum number of connections in the HikariCP pool. Defaults to `numThreads` when not set.
+    </ParamField>
+    <ParamField path="minConnections" type="number" default="numThreads">
+      Minimum number of idle connections maintained by HikariCP. Defaults to `numThreads`.
+    </ParamField>
+    <ParamField path="queueSize" type="number" default="1000">
+      Size of the back-pressure queue for pending database actions. A value of `-1` means unbounded.
+    </ParamField>
+  </Accordion>
+  <Accordion title="Connection pool">
+    <ParamField path="connectionPool" type="string" default="HikariCP">
+      Connection pool implementation. Use `"HikariCP"` for production, `disabled` for embedded databases like H2 or SQLite.
+    </ParamField>
+    <ParamField path="keepAliveConnection" type="boolean" default="false">
+      Keep at least one connection open when using `connectionPool = disabled`. Required for H2 in-memory databases to prevent the database from being dropped when idle.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+## Thread pool sizing
+
+The `Database` object owns an async executor thread pool. Every thread in the pool corresponds to one active JDBC connection. Set `numThreads` to the number of concurrent database connections your application should use.
+
+<Tip>
+For most OLTP workloads, a thread pool of 10–20 threads per CPU core is a reasonable starting point. See the [HikariCP About Pool Sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) guide for a detailed analysis.
+</Tip>
+
+When using `Database.forConfig`, the connection pool maximum size is calculated from `numThreads` automatically. The connection pool maximum can be set larger than `numThreads` to accommodate sessions that hold a connection open while waiting for other async work (for example, inside a transaction).

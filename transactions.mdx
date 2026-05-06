@@ -1,0 +1,174 @@
+---
+title: "Managing database transactions with Slick's DBIO API"
+description: "Run multiple Slick database actions within a single ACID transaction using transactionally, with rollback on failure and savepoint support."
+---
+
+Slick models all database work as `DBIOAction` values that are composed together and executed as a unit. By default each action runs in auto-commit mode, committing immediately after it completes. Wrapping a composed action with `.transactionally` promotes the entire group into a single ACID transaction: if any step fails, the whole transaction is rolled back automatically.
+
+## Transaction basics
+
+Compose your actions first — using `for`-comprehensions, `andThen`, `zip`, or `DBIO.seq` — then wrap the result in `.transactionally` before passing it to `db.run`. This separation makes the intent explicit and ensures that Slick uses a single database connection for the whole sequence.
+
+```scala
+import slick.jdbc.H2Profile.api._
+import scala.concurrent.ExecutionContext.Implicits.global
+
+class Coffees(tag: Tag) extends Table[(String, Double)](tag, "COFFEES") {
+  def name  = column[String]("COF_NAME", O.PrimaryKey)
+  def price = column[Double]("PRICE")
+  def *     = (name, price)
+}
+val coffees = TableQuery[Coffees]
+
+// Compose two actions, then wrap in a transaction
+val action = (for {
+  names <- coffees.filter(_.name.startsWith("ESPRESSO")).map(_.name).result
+  _     <- DBIO.seq(names.map(n => coffees.filter(_.name === n).delete): _*)
+} yield ()).transactionally
+
+val f: Future[Unit] = db.run(action)
+```
+
+The `for`-comprehension above first queries for matching names, then deletes each one. Both steps run inside the same transaction. If the deletion fails, the query results are discarded and the transaction is rolled back.
+
+## Why compose first, then wrap
+
+Building the full action before calling `.transactionally` matters because Slick acquires and releases connection-pool sessions as needed when executing a composed action. Without `.transactionally`, each sub-action may run on a different connection in auto-commit mode. Wrapping ensures one session is held open and one transaction boundary covers the whole action.
+
+<Note>
+The use of `.transactionally` always implies `.withPinnedSession`. You do not need to add `.withPinnedSession` separately when using transactions.
+</Note>
+
+## Example: transferring funds between accounts
+
+A classic use case is a funds transfer where a debit and a credit must both succeed or both be reverted:
+
+```scala
+case class Account(id: Int, owner: String, balance: BigDecimal)
+
+class Accounts(tag: Tag) extends Table[Account](tag, "ACCOUNTS") {
+  def id      = column[Int]("ID", O.PrimaryKey)
+  def owner   = column[String]("OWNER")
+  def balance = column[BigDecimal]("BALANCE")
+  def *       = (id, owner, balance) <> (Account.tupled, Account.unapply)
+}
+val accounts = TableQuery[Accounts]
+
+def transfer(fromId: Int, toId: Int, amount: BigDecimal): DBIO[Unit] = (for {
+  // Debit the sender
+  _ <- accounts
+         .filter(_.id === fromId)
+         .map(_.balance)
+         .update(accounts.filter(_.id === fromId).map(_.balance).result.head.map(_ - amount))
+
+  // A simpler approach using two separate update statements:
+  _ <- sqlu"UPDATE accounts SET balance = balance - $amount WHERE id = $fromId"
+  _ <- sqlu"UPDATE accounts SET balance = balance + $amount WHERE id = $toId"
+} yield ()).transactionally
+
+db.run(transfer(1, 2, BigDecimal("50.00")))
+```
+
+## Auto-commit mode vs explicit transactions
+
+<Tabs>
+  <Tab title="Auto-commit (default)">
+    Each action commits independently. Suitable for isolated reads and single-row inserts.
+
+    ```scala
+    // Each of these commits on its own
+    db.run(coffees += ("Colombian", 7.99))
+    db.run(coffees += ("Espresso", 9.99))
+    ```
+  </Tab>
+  <Tab title="Explicit transaction">
+    All actions commit or roll back together.
+
+    ```scala
+    val action = DBIO.seq(
+      coffees += ("Colombian", 7.99),
+      coffees += ("Espresso", 9.99)
+    ).transactionally
+
+    db.run(action)
+    ```
+  </Tab>
+</Tabs>
+
+## Error handling and rollbacks
+
+Any unhandled exception thrown within a `.transactionally` block causes the entire transaction to roll back. You can also trigger a deliberate rollback by returning `DBIO.failed`:
+
+```scala
+val countAction = coffees.length.result
+
+val rollbackAction = (coffees ++= Seq(
+  ("Cold_Drip",    new SerialBlob(Array[Byte](101))),
+  ("Dutch_Coffee", new SerialBlob(Array[Byte](49)))
+)).flatMap { _ =>
+  // Unconditionally roll back after the insert
+  DBIO.failed(new Exception("Roll it back"))
+}.transactionally
+
+// Wrap in asTry to handle the failure without crashing the Future
+val safeAction = rollbackAction.asTry.flatMap {
+  case Failure(e) => DBIO.successful(e.getMessage)
+  case Success(_) => DBIO.successful("unreachable")
+}
+
+// The count before and after the attempted insert is the same
+db.run(countAction zip safeAction zip countAction).map {
+  case ((before, msg), after) =>
+    println(s"before=$before, after=$after, result=$msg")
+    // before=5, after=5, result=Roll it back
+}
+```
+
+<Warning>
+Failure is not guaranteed to be atomic at the level of an individual `DBIOAction` within a transaction. Error recovery combinators such as `.asTry` and `.cleanUp` applied to inner actions run before the outer `.transactionally` has a chance to roll back. Apply error recovery **outside** the `.transactionally` call if you need to observe whether the transaction succeeded or failed.
+</Warning>
+
+## Nested transactions and savepoints
+
+Slick does not create nested database transactions or savepoints. When you call `.transactionally` on an action that itself contains `.transactionally` blocks, the inner blocks simply participate in the outermost transaction — no savepoints are introduced. This means a failure in an inner block rolls back the entire outer transaction.
+
+```scala
+// The inner .transactionally does not create a savepoint —
+// both updates are part of the same outer transaction.
+val outer = (for {
+  _ <- innerAction.transactionally  // no savepoint created
+  _ <- anotherAction
+} yield ()).transactionally
+```
+
+## Transaction isolation levels
+
+Slick delegates isolation-level control to the underlying JDBC driver. You can set it before executing a transactional action using `SimpleDBIO` to reach the raw JDBC `Connection`:
+
+```scala
+import java.sql.Connection
+
+val setIsolation = SimpleDBIO[Unit] { session =>
+  session.connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE)
+}
+
+val action = (setIsolation >> myBusinessLogic).transactionally
+db.run(action)
+```
+
+Supported isolation levels depend on your database. Common values from `java.sql.Connection` are `TRANSACTION_READ_COMMITTED`, `TRANSACTION_REPEATABLE_READ`, and `TRANSACTION_SERIALIZABLE`.
+
+## Keeping the same connection with withPinnedSession
+
+`.withPinnedSession` forces Slick to keep a single connection open for the duration of a composed action, without necessarily using a transaction. This is useful when you need session-level state (such as temporary tables or `SET` commands) to persist across multiple actions in a sequence that doesn't require all-or-nothing semantics:
+
+```scala
+val sessionAction = (for {
+  _ <- sqlu"SET search_path TO my_schema"
+  rows <- myTable.result
+} yield rows).withPinnedSession
+
+db.run(sessionAction)
+```
+
+Use `.transactionally` when you need atomicity. Use `.withPinnedSession` when you need connection affinity without transaction semantics. `.transactionally` implies `.withPinnedSession` automatically.

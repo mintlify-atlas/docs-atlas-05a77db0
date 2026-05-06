@@ -1,0 +1,310 @@
+---
+title: "Slick database and connection pool configuration reference"
+description: "Complete reference for all Slick configuration options including connection pool settings, thread counts, logging, and async executor options."
+---
+
+Slick is configured through [Typesafe Config](https://github.com/lightbend/config), reading settings from `application.conf` on the classpath. The database connection block (e.g. `mydb { ... }`) controls connection pool and thread pool behaviour. A separate top-level `slick { ... }` block controls global compiler and debugging options. Logging is configured through SLF4J and your chosen logging backend.
+
+## Database connection block
+
+Every database is configured as a named block in `application.conf`. The full set of keys Slick reads from that block are documented below, grouped by concern.
+
+<AccordionGroup>
+  <Accordion title="Connection identity" defaultOpen={true}>
+    <ParamField path="url" type="string">
+      JDBC connection URL. The format is driver-specific, e.g. `jdbc:postgresql://host:5432/dbname` or `jdbc:h2:mem:test1`. Required unless using `dataSourceClass` with `properties`.
+    </ParamField>
+    <ParamField path="driver" type="string">
+      Fully-qualified JDBC driver class name. Used when connecting via URL, e.g. `org.postgresql.Driver` or `com.mysql.cj.jdbc.Driver`. HikariCP also accepts this as `driverClassName`.
+    </ParamField>
+    <ParamField path="dataSourceClass" type="string">
+      Fully-qualified DataSource class name, e.g. `org.postgresql.ds.PGSimpleDataSource`. Alternative to `driver` + `url`; configure connection parameters via `properties`.
+    </ParamField>
+    <ParamField path="properties" type="object">
+      Key-value map of DataSource properties passed to the `dataSourceClass`. Supported keys depend on the driver (e.g. `serverName`, `portNumber`, `databaseName`, `user`, `password` for PostgreSQL).
+    </ParamField>
+    <ParamField path="user" type="string">
+      Database username. Can be used with both `url`-based and `dataSourceClass`-based configuration.
+    </ParamField>
+    <ParamField path="password" type="string">
+      Database password.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Async executor (thread pool)">
+    <ParamField path="numThreads" type="number" default="20">
+      Number of threads in Slick's async executor. This is the primary performance tuning parameter. It controls how many database actions can execute concurrently and serves as the default value for `maxConnections` and `minConnections`.
+    </ParamField>
+    <ParamField path="queueSize" type="number" default="1000">
+      Maximum number of pending actions waiting in the back-pressure queue before Slick applies back-pressure to callers. Set to `-1` for an unbounded queue (not recommended in production).
+    </ParamField>
+    <ParamField path="maxConnections" type="number" default="numThreads">
+      Alias for the HikariCP `maximumPoolSize`. Defaults to `numThreads` when not specified.
+    </ParamField>
+    <ParamField path="minConnections" type="number" default="numThreads">
+      Alias for the HikariCP `minimumIdle`. Defaults to `numThreads` when not specified.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Connection pool">
+    <ParamField path="connectionPool" type="string" default="HikariCP">
+      Connection pool implementation. Supported values:
+      - `"HikariCP"` — use HikariCP (requires `slick-hikaricp` on the classpath)
+      - `disabled` — use direct JDBC connections with no pooling
+    </ParamField>
+    <ParamField path="keepAliveConnection" type="boolean" default="false">
+      When `connectionPool = disabled`, keep at least one connection permanently open. Required for H2 in-memory databases.
+    </ParamField>
+    <ParamField path="poolName" type="string">
+      Name for this pool instance. Used as the JMX bean name and in log output. Defaults to the config path key.
+    </ParamField>
+    <ParamField path="registerMbeans" type="boolean" default="false">
+      Register JMX management beans for the async executor and HikariCP pool.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="HikariCP timeout settings">
+    <ParamField path="connectionTimeout" type="number" default="30000">
+      Maximum time in milliseconds a caller waits to acquire a connection from the pool. Throws `SQLException` if exceeded. Default: 30 seconds.
+    </ParamField>
+    <ParamField path="validationTimeout" type="number" default="5000">
+      Maximum time in milliseconds HikariCP spends validating a connection. Must be less than `connectionTimeout`. Default: 5 seconds.
+    </ParamField>
+    <ParamField path="idleTimeout" type="number" default="600000">
+      Maximum time in milliseconds a connection can remain idle in the pool. Set to `0` to disable retirement of idle connections. Default: 10 minutes.
+    </ParamField>
+    <ParamField path="maxLifetime" type="number" default="1800000">
+      Maximum lifetime in milliseconds of a connection in the pool. Connections exceeding this age are retired and replaced. Default: 30 minutes.
+    </ParamField>
+    <ParamField path="leakDetectionThreshold" type="number" default="0">
+      If a connection is held longer than this many milliseconds, HikariCP logs a warning. Set to `0` to disable. Default: disabled.
+    </ParamField>
+    <ParamField path="initializationFailTimeout" type="number" default="-1">
+      Controls startup behaviour when the database is unreachable. `-1` disables the check; `0` fails fast with no wait; values greater than `0` set a maximum wait in milliseconds. Default: `-1` (pool starts even if database is unreachable).
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="HikariCP connection behaviour">
+    <ParamField path="keepAliveTime" type="number" default="0">
+      Interval in milliseconds at which HikariCP sends a keep-alive ping on idle connections. Set to a value shorter than your database's idle connection timeout. Default: disabled.
+    </ParamField>
+    <ParamField path="connectionTestQuery" type="string">
+      SQL statement used to validate connections before use (e.g. `SELECT 1`). Only needed for JDBC3 drivers that do not implement `Connection.isValid()`.
+    </ParamField>
+    <ParamField path="connectionInitSql" type="string">
+      SQL statement executed on every new connection after creation, e.g. `SET search_path = myschema`.
+    </ParamField>
+    <ParamField path="autoCommit" type="boolean" default="true">
+      Default auto-commit mode for new connections.
+    </ParamField>
+    <ParamField path="transactionIsolation" type="string">
+      Default transaction isolation level. Values: `READ_UNCOMMITTED`, `READ_COMMITTED`, `REPEATABLE_READ`, `SERIALIZABLE`.
+    </ParamField>
+    <ParamField path="readOnly" type="boolean" default="false">
+      Open all connections in read-only mode.
+    </ParamField>
+    <ParamField path="schema" type="string">
+      Default schema set on all connections.
+    </ParamField>
+    <ParamField path="catalog" type="string">
+      Default catalog set on all connections.
+    </ParamField>
+    <ParamField path="isolateInternalQueries" type="boolean" default="false">
+      Run HikariCP's internal housekeeping queries in a separate transaction. Useful when `autoCommit = false`.
+    </ParamField>
+    <ParamField path="allowPoolSuspension" type="boolean" default="false">
+      Enable the ability to suspend and resume the pool via JMX.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+## Global Slick options
+
+These keys live under the top-level `slick` key and apply to all database instances. They are defined in Slick's own `reference.conf` and can be overridden in your `application.conf`.
+
+```hocon application.conf
+slick {
+  # Format SQL statements with line breaks and indentation in log output.
+  # Does not apply to the Plain SQL API. Default: false.
+  sqlIndent = false
+
+  # Use ANSI colour sequences in AST tree dumps. Default: false.
+  ansiDump = false
+
+  # Use Unicode box-drawing characters in tree dumps. Default: false.
+  unicodeDump = false
+
+  # Dump individual Select and Ref nodes instead of collapsing them into
+  # Path elements in tree dumps. Default: false.
+  dumpPaths = false
+
+  # Verify types after every query compiler phase. Useful for debugging the
+  # compiler; has a significant performance cost. Default: false.
+  verifyTypes = false
+
+  # Detect and warn about unnecessary AST rebuilds after compiler phases.
+  # Only relevant when phase logging is enabled. Default: false.
+  detectRebuild = false
+}
+```
+
+<AccordionGroup>
+  <Accordion title="Profile-specific options">
+    Some profiles accept additional configuration under their own key:
+
+    ```hocon application.conf
+    # MySQLProfile: default SQL type for unbounded strings.
+    # When null, picks TEXT where possible, otherwise VARCHAR(254).
+    slick.jdbc.MySQLProfile {
+      defaultStringType = null
+    }
+
+    # SQLServerProfile: same option for SQL Server.
+    slick.jdbc.SQLServerProfile {
+      defaultStringType = null
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Logging
+
+Slick uses SLF4J for logging. The loggers below are the most useful for diagnosing query behaviour and performance. Configure them in your `logback.xml` or equivalent.
+
+<AccordionGroup>
+  <Accordion title="Action and query logging" defaultOpen={true}>
+
+    | Logger | What it logs |
+    |--------|-------------|
+    | `slick.basic.BasicBackend.action` | Every database I/O action that is executed |
+    | `slick.basic.BasicBackend.stream` | Streaming actions |
+    | `slick.jdbc.JdbcBackend.statement` | All SQL statements sent to the database |
+    | `slick.jdbc.JdbcBackend.parameter` | Bind variable values for prepared statements |
+    | `slick.jdbc.JdbcBackend.benchmark` | Execution time for each SQL statement |
+    | `slick.jdbc.StatementInvoker.result` | First rows of each non-streaming result set |
+    | `slick.jdbc.DriverDataSource` | JDBC driver loading events |
+
+    Example Logback configuration for SQL debugging:
+
+    ```xml logback.xml
+    <configuration>
+      <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+          <pattern>%logger{30} %msg%n</pattern>
+        </encoder>
+      </appender>
+
+      <root level="info">
+        <appender-ref ref="STDOUT" />
+      </root>
+
+      <!-- Log every SQL statement -->
+      <logger name="slick.jdbc.JdbcBackend.statement" level="debug" />
+
+      <!-- Log bind variable values -->
+      <logger name="slick.jdbc.JdbcBackend.parameter" level="debug" />
+
+      <!-- Log statement timing -->
+      <logger name="slick.jdbc.JdbcBackend.benchmark" level="debug" />
+    </configuration>
+    ```
+
+  </Accordion>
+
+  <Accordion title="Query compiler logging">
+
+    | Logger | What it logs |
+    |--------|-------------|
+    | `slick.compiler` | All compiler output |
+    | `slick.compiler.QueryCompiler` | Full AST dump after every compilation phase |
+    | `slick.compiler.QueryCompilerBenchmark` | Per-phase compilation time |
+
+    Individual compiler phases can be logged independently. All phase loggers inherit from `slick.compiler` by default:
+
+    ```xml logback.xml
+    <!-- Dump AST after every compiler phase (very verbose) -->
+    <logger name="slick.compiler.QueryCompiler" level="debug" />
+
+    <!-- Log only the join rewriting phase -->
+    <logger name="slick.compiler.RewriteJoins" level="debug" />
+
+    <!-- Log only type inference -->
+    <logger name="slick.compiler.InferTypes" level="debug" />
+    ```
+
+    <Warning>
+    Enabling `slick.compiler.QueryCompiler` at `debug` level generates a large volume of output. Enable it only for specific queries during active debugging.
+    </Warning>
+
+  </Accordion>
+
+  <Accordion title="Utility loggers">
+
+    | Logger | What it logs |
+    |--------|-------------|
+    | `slick.util.AsyncExecutor` | Thread pool lifecycle events |
+    | `slick.memory.HeapBackend` | In-memory (heap) database operations |
+    | `slick.memory.QueryInterpreter` | In-memory query interpretation |
+    | `slick.relational.ResultConverterCompiler` | Result set converter compilation |
+
+  </Accordion>
+</AccordionGroup>
+
+## JMX monitoring
+
+When `registerMbeans = true` is set in the database configuration, Slick registers the following JMX management beans. The bean names use the `poolName` config value, or the config path key if `poolName` is not set.
+
+```hocon application.conf
+mydb = {
+  connectionPool = "HikariCP"
+  poolName       = "mydb"
+  registerMbeans = true
+  # ... other settings
+}
+```
+
+The registered beans are:
+
+- `slick:type=AsyncExecutor,name=mydb` — Slick thread pool metrics (active threads, queue size)
+- `com.zaxxer.hikari:type=PoolConfig (mydb)` — HikariCP pool configuration
+- `com.zaxxer.hikari:type=Pool (mydb)` — HikariCP runtime pool statistics
+
+<Note>
+JMX metrics are exposed through the platform MBean server. Use JConsole, VisualVM, or your APM agent to connect and read pool metrics in production.
+</Note>
+
+## Complete example
+
+The following block combines the most commonly needed settings for a production PostgreSQL deployment:
+
+```hocon application.conf
+mydb = {
+  connectionPool  = "HikariCP"
+  dataSourceClass = "org.postgresql.ds.PGSimpleDataSource"
+  properties = {
+    serverName   = "db.example.com"
+    portNumber   = "5432"
+    databaseName = "production"
+    user         = ${?PG_USER}
+    password     = ${?PG_PASSWORD}
+  }
+
+  numThreads     = 10
+  maxConnections = 10
+  minConnections = 10
+  queueSize      = 1000
+
+  connectionTimeout    = 30000
+  validationTimeout    = 5000
+  idleTimeout          = 600000
+  maxLifetime          = 1800000
+  keepAliveTime        = 60000
+
+  poolName       = "mydb"
+  registerMbeans = true
+}
+
+slick {
+  sqlIndent = true
+}
+```

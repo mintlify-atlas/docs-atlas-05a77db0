@@ -1,0 +1,357 @@
+---
+title: "Query combinators and Compiled query API reference"
+description: "Reference for Slick's Query[E, U, C] type, query combinators (filter, map, join, groupBy, sortBy), and the Compiled query wrapper."
+---
+
+Slick represents database queries as values of type `Query[E, U, C[_]]`. You compose queries using familiar collection-style combinators — `filter`, `map`, `join`, and others — and Slick translates the result into SQL at execution time. Queries are lazy: no database communication happens until you call `.result` and run the action.
+
+## The Query type
+
+```scala
+abstract class Query[+E, U, C[_]] extends QueryBase[C[U]]
+```
+
+The three type parameters carry distinct roles:
+
+| Parameter | Role | Example |
+|-----------|------|---------|
+| `E` | The *mixed* (lifted) type you work with inside combinators | `Rep[String]`, `(Rep[Int], Rep[String])` |
+| `U` | The *unpacked* Scala type you get when the query is executed | `String`, `(Int, String)` |
+| `C[_]` | The collection container for results | `Seq` |
+
+`TableQuery[T]` is the standard entry point. It creates a `Query` whose `E` is your `Table` subclass and whose `U` is your mapped row type.
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+class Users(tag: Tag) extends Table[(Int, String)](tag, "USERS") {
+  def id   = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+  def name = column[String]("NAME")
+  def *    = (id, name)
+}
+
+val users = TableQuery[Users]
+```
+
+---
+
+## Core combinators
+
+### filter / filterNot
+
+```scala
+def filter[T](f: E => T)(implicit wt: CanBeQueryCondition[T]): Query[E, U, C]
+def filterNot[T](f: E => T)(implicit wt: CanBeQueryCondition[T]): Query[E, U, C]
+```
+
+Restricts rows using a predicate. The predicate must return a `Rep[Boolean]`, `Rep[Option[Boolean]]`, or plain `Boolean`.
+
+```scala
+val adults = users.filter(_.age >= 18)
+val nonAdmins = users.filterNot(_.role === "admin")
+```
+
+<ParamField path="body.f" type="E => T" required>
+  A function from the row element to a condition. Only `Rep[Boolean]`, `Rep[Option[Boolean]]`, or `Boolean` are accepted — plain Scala booleans from outside the query are lifted automatically via `LiteralColumn`.
+</ParamField>
+
+#### Conditional filters
+
+```scala
+def filterOpt[V, T : CanBeQueryCondition](optValue: Option[V])(f: (E, V) => T): Query[E, U, C]
+def filterIf[T : CanBeQueryCondition](p: Boolean)(f: E => T): Query[E, U, C]
+```
+
+`filterOpt` applies the predicate only when the `Option` is defined; `filterIf` applies it only when the boolean is `true`. Both return the original query unchanged when their condition is not met.
+
+```scala
+val maybeEmail: Option[String] = Some("alice@example.com")
+users.filterOpt(maybeEmail)((u, email) => u.email === email)
+```
+
+---
+
+### map
+
+```scala
+def map[F, G, T](f: E => F)(implicit shape: Shape[? <: FlatShapeLevel, F, T, G]): Query[G, T, C]
+```
+
+Projects each row to a new shape, analogous to SQL `SELECT`. The result is a new `Query` whose element type reflects the projection.
+
+```scala
+val names: Query[Rep[String], String, Seq] = users.map(_.name)
+val pairs: Query[(Rep[Int], Rep[String]), (Int, String), Seq] = users.map(u => (u.id, u.name))
+```
+
+<ParamField path="body.f" type="E => F" required>
+  Projection function. The return type `F` must have an implicit `Shape` in scope.
+</ParamField>
+
+---
+
+### flatMap
+
+```scala
+def flatMap[F, T, D[_]](f: E => Query[F, T, D]): Query[F, T, C]
+```
+
+Sequences one query per row. In SQL this corresponds to an implicit inner join. Prefer `join` for explicit join control; use `flatMap` (or for-comprehensions) when the join structure is derived from row values.
+
+```scala
+val q = for {
+  u <- users
+  a <- addresses if a.userId === u.id
+} yield (u.name, a.city)
+// desugars to users.flatMap(u => addresses.filter(_.userId === u.id).map(a => (u.name, a.city)))
+```
+
+---
+
+### sortBy
+
+```scala
+def sortBy[T](f: E => T)(implicit ev: T => Ordered): Query[E, U, C]
+```
+
+Orders the result. Use `.asc` / `.desc` on columns to control direction, and `.nullsFirst` / `.nullsLast` for null placement.
+
+```scala
+users.sortBy(_.name.asc)
+users.sortBy(u => (u.lastName.asc, u.firstName.asc))
+```
+
+<ParamField path="body.f" type="E => T" required>
+  Returns the ordering expression. `T` must be implicitly convertible to `Ordered`.
+</ParamField>
+
+---
+
+### take / drop
+
+```scala
+def take(num: Int): Query[E, U, C]
+def drop(num: Int): Query[E, U, C]
+```
+
+Limit and offset, translating to SQL `LIMIT` and `OFFSET`.
+
+```scala
+users.drop(10).take(20)   // rows 11-30
+```
+
+---
+
+### distinct / distinctOn
+
+```scala
+def distinct: Query[E, U, C]
+def distinctOn[F, T](f: E => F)(implicit shape: Shape[? <: FlatShapeLevel, F, T, ?]): Query[E, U, C]
+```
+
+Eliminates duplicate rows. `distinctOn` deduplicates by a specific projection only.
+
+```scala
+users.map(_.domain).distinct
+users.distinctOn(_.email)
+```
+
+---
+
+### groupBy
+
+```scala
+def groupBy[K, T, G, P](f: E => K)(
+  implicit kshape: Shape[? <: FlatShapeLevel, K, T, G],
+           vshape: Shape[? <: FlatShapeLevel, E, ?, P]
+): Query[(G, Query[P, U, Seq]), (T, Query[P, U, Seq]), C]
+```
+
+Partitions rows by a key function. The result is a query of `(key, subquery)` pairs. Aggregate functions (`length`, `avg`, `sum`, etc.) are applied to the subquery.
+
+```scala
+val countByDomain = users
+  .groupBy(_.domain)
+  .map { case (domain, group) => (domain, group.length) }
+```
+
+<Note>
+  `groupBy` always yields a sub-query, not a flat projection. You must `map` over the result and apply aggregate methods to the group before running it.
+</Note>
+
+---
+
+### union / unionAll
+
+```scala
+def union[O >: E, R, D[_]](other: Query[O, U, D]): Query[O, U, C]
+def unionAll[O >: E, R, D[_]](other: Query[O, U, D]): Query[O, U, C]
+```
+
+`union` removes duplicates; `unionAll` (aliased as `++`) preserves them.
+
+```scala
+val combined = activeUsers ++ archivedUsers
+```
+
+---
+
+### exists / length
+
+```scala
+def exists: Rep[Boolean]
+def length: Rep[Int]
+```
+
+`exists` compiles to a SQL `EXISTS` subquery. `length` compiles to `COUNT(*)`.
+
+```scala
+val hasAdmins: Rep[Boolean] = users.filter(_.role === "admin").exists
+val total: Rep[Int]         = users.length
+```
+
+---
+
+### result
+
+```scala
+// Provided via implicit extension from the profile API
+def result: DBIOAction[C[U], Streaming[U], Effect.Read]
+```
+
+Converts a `Query` into a `DBIOAction` that can be run against a database. You must import the profile API to bring this extension method into scope.
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+val action: DBIO[Seq[(Int, String)]] = users.result
+```
+
+---
+
+## Join combinators
+
+<Tabs>
+  <Tab title="join (inner)">
+    ```scala
+    def join[E2, U2, D[_]](q2: Query[E2, U2, D]): BaseJoinQuery[E, E2, U, U2, C, E, E2]
+    ```
+
+    Returns a cross join unless you chain `.on(predicate)` to add a condition.
+
+    ```scala
+    val q = users.join(addresses).on(_.id === _.userId)
+    ```
+  </Tab>
+  <Tab title="joinLeft">
+    ```scala
+    def joinLeft[E2, U2, D[_], O2](q2: Query[E2, ?, D])(
+      implicit ol: OptionLift[E2, O2],
+               sh: Shape[FlatShapeLevel, O2, U2, ?]
+    ): BaseJoinQuery[E, O2, U, U2, C, E, E2]
+    ```
+
+    Left outer join. The right side is wrapped in `Option`; non-matching rows produce `None`.
+
+    ```scala
+    val q = users.joinLeft(addresses).on(_.id === _.userId)
+    // right side type: Rep[Option[String]]
+    ```
+  </Tab>
+  <Tab title="joinRight">
+    ```scala
+    def joinRight[E1 >: E, E2, U2, D[_], O1, U1](q2: Query[E2, U2, D])(
+      implicit ol: OptionLift[E1, O1],
+               sh: Shape[FlatShapeLevel, O1, U1, ?]
+    ): BaseJoinQuery[O1, E2, U1, U2, C, E, E2]
+    ```
+
+    Right outer join. The left side is wrapped in `Option`.
+  </Tab>
+  <Tab title="joinFull">
+    ```scala
+    def joinFull[E1 >: E, E2, U2, D[_], O1, U1, O2](q2: Query[E2, ?, D])(
+      implicit ol1: OptionLift[E1, O1], sh1: Shape[FlatShapeLevel, O1, U1, ?],
+               ol2: OptionLift[E2, O2], sh2: Shape[FlatShapeLevel, O2, U2, ?]
+    ): BaseJoinQuery[O1, O2, U1, U2, C, E, E2]
+    ```
+
+    Full outer join. Both sides are wrapped in `Option`.
+  </Tab>
+</Tabs>
+
+The `.on` method on `BaseJoinQuery` adds the join predicate:
+
+```scala
+def on[T <: Rep[?]](pred: (B1, B2) => T)(implicit wt: CanBeQueryCondition[T]): Query[(E1, E2), (U1, U2), C]
+```
+
+---
+
+## Compiled queries
+
+`Compiled` wraps a parameterized query function and pre-compiles it once, reusing the compiled plan on every invocation.
+
+```scala
+import slick.lifted.Compiled
+
+val byId = Compiled { id: Rep[Int] =>
+  users.filter(_.id === id)
+}
+
+// Run with a concrete parameter — no re-compilation
+val action = byId(42).result
+```
+
+<Tip>
+  Use `Compiled` for frequently executed queries to avoid repeated query compilation overhead. The wrapper supports functions with up to 22 parameters, and parameters may themselves be tuples.
+</Tip>
+
+---
+
+## Rep[T] and column operators
+
+`Rep[T]` is the lifted representation of a single column value.
+
+```scala
+trait Rep[T] {
+  def encodeRef(path: Node): Rep[T]
+  def toNode: Node
+}
+```
+
+Extension methods are added via implicit conversions depending on the type `T`:
+
+<CardGroup cols={2}>
+  <Card title="Equality and comparison" icon="equals">
+    `===`, `=!=`, `<`, `<=`, `>`, `>=`
+    Available on all `Rep[T]` where `T` has an `Ordering`.
+  </Card>
+  <Card title="Null checks" icon="circle-question">
+    `isNull`, `isDefined` (alias `isNotNull`)
+    Available on `Rep[Option[T]]`.
+  </Card>
+  <Card title="Boolean logic" icon="code-branch">
+    `&&`, `||`, `unary_!`
+    Available on `Rep[Boolean]` and `Rep[Option[Boolean]]`.
+  </Card>
+  <Card title="String operations" icon="font">
+    `like`, `++` (concatenation), `toUpperCase`, `toLowerCase`, `ltrim`, `rtrim`, `length`
+    Available on `Rep[String]` and `Rep[Option[String]]`.
+  </Card>
+</CardGroup>
+
+```scala
+// Equality (=== compiles to SQL =)
+users.filter(_.name === "Alice")
+
+// Null check on an optional column
+users.filter(_.middleName.isDefined)
+
+// Combining predicates
+users.filter(u => u.age >= 18 && u.active)
+```
+
+<Warning>
+  Use `===` (triple equals) for SQL equality, not `==`. The standard Scala `==` compares the `Rep` wrapper objects and always produces a plain `Boolean`, which is a compile-time valid but logically incorrect predicate.
+</Warning>

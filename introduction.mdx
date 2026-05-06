@@ -1,0 +1,97 @@
+---
+title: "What is Slick? Functional Relational Mapping for Scala"
+description: "Slick is a Functional Relational Mapping library for Scala that brings type-safe, async database access using familiar collections syntax."
+---
+
+Slick ("Scala Language-Integrated Connection Kit") is a Functional Relational Mapping (FRM) library for Scala that makes it easy to work with relational databases. It lets you work with stored data almost as if you were using Scala collections, while giving you full control over when database access happens and which data is transferred. Database calls execute asynchronously, making Slick a natural fit for reactive applications.
+
+## Functional Relational Mapping
+
+Slick is not an ORM. Instead of mapping objects to tables and hiding SQL behind them, Slick brings the relational model directly into Scala as first-class values. You write queries using standard Scala constructs — `map`, `filter`, `for` comprehensions — and Slick compiles them to efficient SQL at build time.
+
+```scala
+// Query that only returns the "name" column
+// Equivalent SQL: SELECT NAME FROM COFFEES
+coffees.map(_.name)
+
+// Query that limits results by price
+// Equivalent SQL: SELECT * FROM COFFEES WHERE PRICE < 10.0
+coffees.filter(_.price < 10.0)
+```
+
+Defining a schema uses plain Scala classes with no XML configuration or annotations:
+
+```scala
+class Coffees(tag: Tag) extends Table[(String, Double)](tag, "COFFEES") {
+  def name  = column[String]("COF_NAME", O.PrimaryKey)
+  def price = column[Double]("PRICE")
+  def *     = (name, price)
+}
+
+val coffees = TableQuery[Coffees]
+```
+
+Queries compose naturally across your codebase:
+
+```scala
+// Create a query for coffee names with a price less than 10, sorted by name
+coffees.filter(_.price < 10.0).sortBy(_.name).map(_.name)
+// Equivalent SQL: SELECT NAME FROM COFFEES WHERE PRICE < 10.0 ORDER BY NAME
+```
+
+## Key benefits
+
+**Type safety.** Slick queries are checked by the Scala compiler. A misspelled column name or a type mismatch is a compile error, not a runtime exception. For example, accessing a non-existent column `prices` produces:
+
+```text
+GettingStartedOverview.scala:89: value prices is not a member of Coffees
+      coffees.map(_.prices).result
+                    ^
+```
+
+**Composability.** Query fragments are ordinary Scala values. You can build them incrementally, pass them to functions, and combine them without losing type information.
+
+**Asynchronous by default.** Every database operation returns a `DBIOAction` that you run with `db.run(...)`, which yields a `Future`. There is no blocking API to reach for accidentally.
+
+**Reactive Streams support.** Results can be streamed back as a `DatabasePublisher` that conforms to the Reactive Streams interface, making integration with Akka Streams, FS2, or ZIO straightforward.
+
+**Plain SQL escape hatch.** When you need full SQL control, Slick's string interpolators let you write raw SQL while still executing it asynchronously and safely:
+
+```scala
+val limit = 10.0
+
+// Automatically uses a bind variable — safe from SQL injection
+sql"select COF_NAME from COFFEES where PRICE < $limit".as[String]
+// Executed SQL: SELECT COF_NAME FROM COFFEES WHERE PRICE < ?
+```
+
+## Reactive applications
+
+Slick is designed for non-blocking, asynchronous application architectures aligned with the Reactive Manifesto:
+
+- **Back-pressure.** Slick queues database I/O actions up to a configurable limit, failing fast when the limit is reached rather than creating unbounded threads.
+- **Clean I/O separation.** Blocking database I/O runs in Slick's own thread pool, keeping your application's thread pool free for CPU-bound work.
+- **Streaming results.** Large result sets can be consumed element-by-element through Reactive Streams, avoiding materializing the entire result in memory.
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Get started" icon="rocket" href="/quickstart">
+    Add Slick to your project and run your first query against an in-memory H2 database.
+  </Card>
+  <Card title="Define a schema" icon="table" href="/schemas">
+    Learn how to map Scala classes to database tables, define columns, and set up relationships.
+  </Card>
+  <Card title="Write queries" icon="magnifying-glass" href="/queries">
+    Explore filtering, joining, sorting, aggregating, and composing queries.
+  </Card>
+  <Card title="Database I/O actions" icon="bolt" href="/dbio-actions">
+    Understand how DBIOAction works, how to sequence operations, and how to handle transactions.
+  </Card>
+  <Card title="Plain SQL" icon="code" href="/plain-sql">
+    Use SQL string interpolation when you need to drop below the query DSL.
+  </Card>
+  <Card title="Supported databases" icon="database" href="/supported-databases">
+    See which databases Slick supports and which profile to import for each one.
+  </Card>
+</CardGroup>

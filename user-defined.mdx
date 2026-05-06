@@ -1,0 +1,172 @@
+---
+title: "Custom column types and database functions in Slick"
+description: "Extend Slick with custom scalar database functions, user-defined column types, MappedColumnType, and custom aggregate expressions."
+---
+
+Slick covers the most common SQL operations through its typed DSL, but real applications often need to call database-specific functions, map proprietary column encodings to Scala types, or work with plain SQL result sets that require custom deserialization. This page describes each of those extension points with working examples drawn from the Slick source.
+
+## Scalar database functions
+
+When your database has a scalar function that Slick does not expose directly, wrap it with `SimpleFunction`. There are factory methods for unary, binary, and ternary arities with fixed, statically-known types.
+
+### Unary, binary, and ternary functions
+
+```scala
+import java.sql.Date
+import slick.jdbc.H2Profile.api._
+
+// H2's day_of_week() function: takes a Date, returns an Int
+val dayOfWeek = SimpleFunction.unary[Date, Int]("day_of_week")
+
+// Use it just like any other column expression
+class SalesPerDay(tag: Tag) extends Table[(Date, Int)](tag, "SALES_PER_DAY") {
+  def day   = column[Date]("DAY", O.PrimaryKey)
+  def count = column[Int]("COUNT")
+  def *     = (day, count)
+}
+val salesPerDay = TableQuery[SalesPerDay]
+
+val q = for {
+  (dow, rows) <- salesPerDay.map(s => (dayOfWeek(s.day), s.count)).groupBy(_._1)
+} yield (dow, rows.map(_._2).sum)
+// Compiles to: SELECT day_of_week("DAY"), sum("COUNT") FROM "SALES_PER_DAY" GROUP BY day_of_week("DAY")
+```
+
+### Polymorphic or varargs functions
+
+For functions that need to accept different types, work with `Option`-wrapped values, or take a variable number of arguments, use `SimpleFunction.apply` to get an untyped instance, then add your own typed wrapper:
+
+```scala
+// Typed wrapper for day_of_week that works with any Rep[Date]
+def dayOfWeek2(c: Rep[Date]) =
+  SimpleFunction[Int]("day_of_week").apply(Seq(c))
+```
+
+This pattern also works when you want to accept both `Rep[T]` and `Rep[Option[T]]` in a single function.
+
+## SimpleBinaryOperator and SimpleLiteral
+
+`SimpleBinaryOperator` lets you introduce infix SQL operators that Slick does not model. `SimpleLiteral` inserts a raw SQL fragment at a specific point in a query — useful for database constants or zero-argument functions:
+
+```scala
+// Insert the SQL literal CURRENT_DATE into a query
+val current_date = SimpleLiteral[java.sql.Date]("CURRENT_DATE")
+
+// Use it in a projection — no column argument needed
+salesPerDay.map(_ => current_date)
+// Compiles to: SELECT CURRENT_DATE FROM "SALES_PER_DAY"
+```
+
+For even more flexibility — for example, function-like expressions with unusual SQL syntax — use `SimpleExpression` directly. It gives you full control over how the expression is rendered by the SQL generator.
+
+## Custom column types with MappedColumnType
+
+When you have an application-specific Scala type that should be stored as a primitive database type, implement a mapping with `MappedColumnType.base`. You provide two functions: one from your type to the database type, and one from the database type back to your type.
+
+### Mapping an enumeration to a numeric column
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+object Bool extends Enumeration {
+  type Bool = Value
+  val True, False = Value
+
+  // Maps Bool.True -> 1, Bool.False -> 0 in the database
+  val columnMapper: BaseColumnType[Bool] = MappedColumnType.base[Bool, Int](
+    {
+      case True  => 1
+      case False => 0
+    },
+    { i => if (i == 1) True else False }
+  )
+}
+
+// Make the mapper available implicitly so Slick picks it up in table definitions
+implicit val boolColumnType: BaseColumnType[Bool.Bool] = Bool.columnMapper
+
+// Bool.True and Bool.False can now be used like any built-in column type
+class Flags(tag: Tag) extends Table[(Int, Bool.Bool)](tag, "FLAGS") {
+  def id    = column[Int]("ID", O.PrimaryKey)
+  def value = column[Bool.Bool]("VALUE")   // stored as NUMBER(1) in the DB
+  def *     = (id, value)
+}
+```
+
+### Mapping a Color enum to a String column
+
+```scala
+sealed trait Color
+case object Red   extends Color
+case object Green extends Color
+case object Blue  extends Color
+
+implicit val colorColumnType: BaseColumnType[Color] =
+  MappedColumnType.base[Color, String](
+    {
+      case Red   => "RED"
+      case Green => "GREEN"
+      case Blue  => "BLUE"
+    },
+    {
+      case "RED"   => Red
+      case "GREEN" => Green
+      case "BLUE"  => Blue
+    }
+  )
+
+class Items(tag: Tag) extends Table[(Int, Color)](tag, "ITEMS") {
+  def id    = column[Int]("ID", O.PrimaryKey)
+  def color = column[Color]("COLOR")   // stored as VARCHAR in the DB
+  def *     = (id, color)
+}
+```
+
+For more complex scenarios — such as using a different `JdbcType` under the hood or overriding null handling — you can subclass `MappedJdbcType` directly instead of using the `base` helper.
+
+## Custom types in Plain SQL
+
+When using [Plain SQL queries](/plain-sql), Slick requires `GetResult` (for reading rows) and `SetParameter` (for binding parameters) instances for your custom types.
+
+```scala
+import slick.jdbc.{GetResult, SetParameter}
+
+// Reading a Color from a SQL result set
+implicit val getColor: GetResult[Color] = GetResult { r =>
+  r.nextString() match {
+    case "RED"   => Red
+    case "GREEN" => Green
+    case "BLUE"  => Blue
+  }
+}
+
+// Binding a Color as a SQL parameter
+implicit val setColor: SetParameter[Color] = SetParameter { (color, pp) =>
+  val s = color match {
+    case Red   => "RED"
+    case Green => "GREEN"
+    case Blue  => "BLUE"
+  }
+  pp.setString(s)
+}
+
+// Now usable in interpolated Plain SQL
+val targetColor: Color = Green
+val q = sql"SELECT id FROM items WHERE color = $targetColor".as[Int]
+```
+
+## Other database functions and stored procedures
+
+For database functions that return complete result sets, or for stored procedures, use [Plain SQL queries](/plain-sql) rather than `SimpleFunction`. Stored procedures that return multiple result sets are not currently supported by Slick.
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+// Call a stored procedure via Plain SQL
+val result = sql"CALL my_stored_procedure(${userId})".as[(Int, String)]
+db.run(result)
+```
+
+<Note>
+`SimpleFunction`, `SimpleBinaryOperator`, and `SimpleLiteral` are all available from the profile API import (`import slick.jdbc.H2Profile.api._`). You do not need any additional imports beyond the standard Slick profile import.
+</Note>

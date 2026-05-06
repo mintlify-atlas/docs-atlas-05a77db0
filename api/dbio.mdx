@@ -1,0 +1,336 @@
+---
+title: "DBIOAction and DBIO combinators API reference guide"
+description: "Reference for Slick's DBIOAction[R, S, E] type, DBIO combinators for sequencing and composing database operations, and streaming actions."
+---
+
+Slick separates the *description* of a database operation from its *execution*. A `DBIOAction` is an immutable, composable description of work to be performed against a database. You build up a `DBIOAction` using combinators, then hand it to `db.run(action)` to execute it asynchronously.
+
+## The DBIOAction type
+
+```scala
+sealed trait DBIOAction[+R, +S <: NoStream, -E <: Effect]
+```
+
+<ParamField path="body.R" type="type parameter" required>
+  The result type when the action completes. For example, `Seq[(Int, String)]` for a query returning rows, or `Int` for a row count.
+</ParamField>
+
+<ParamField path="body.S" type="type parameter" required>
+  Streaming marker. `Streaming[T]` for actions that can stream elements of type `T`; `NoStream` for non-streaming actions.
+</ParamField>
+
+<ParamField path="body.E" type="type parameter" required>
+  Effect type, composed from `Effect.Read`, `Effect.Write`, `Effect.Schema`, and `Effect.Transactional`. Contravariant: a context requiring only `Effect.Read` can accept any effect.
+</ParamField>
+
+### Type aliases
+
+```scala
+// From slick.dbio package object
+type DBIO[+R]              = DBIOAction[R, NoStream, Effect.All]
+type StreamingDBIO[+R, +T] = DBIOAction[R, Streaming[T], Effect.All]
+```
+
+`DBIO[R]` is the shorthand you use in most application code. It erases both the streaming and effect information. When you need to restrict or track effects, use the full `DBIOAction` type.
+
+---
+
+## Instance combinators
+
+### map
+
+```scala
+def map[R2](f: R => R2)(implicit executor: ExecutionContext): DBIOAction[R2, NoStream, E]
+```
+
+Transforms the result of a successful action. If the action fails, the failure propagates unchanged.
+
+```scala
+val countAction: DBIO[Int] = users.length.result
+val messageAction: DBIO[String] = countAction.map(n => s"Found $n users")
+```
+
+<ParamField path="body.f" type="R => R2" required>
+  Pure transformation applied to the result value. Runs on the provided `ExecutionContext`.
+</ParamField>
+
+---
+
+### flatMap
+
+```scala
+def flatMap[R2, S2 <: NoStream, E2 <: Effect](
+  f: R => DBIOAction[R2, S2, E2]
+)(implicit executor: ExecutionContext): DBIOAction[R2, S2, E with E2]
+```
+
+Chains two actions sequentially: runs the first, passes its result to `f`, then runs the returned action. The combined effect type is the intersection of both effects.
+
+```scala
+val insertAndCount: DBIO[Int] = for {
+  _ <- users += (0, "Bob")
+  n <- users.length.result
+} yield n
+```
+
+---
+
+### andThen
+
+```scala
+def andThen[R2, S2 <: NoStream, E2 <: Effect](
+  a: DBIOAction[R2, S2, E2]
+): DBIOAction[R2, S2, E with E2]
+```
+
+Runs a second action after the first and returns the second result, discarding the first. Equivalent to `flatMap(_ => a)` but more efficient for cases where you do not need the first result.
+
+```scala
+val action = users.delete.andThen(users.length.result)
+```
+
+Aliased as `>>`:
+
+```scala
+val action = users.delete >> users.length.result
+```
+
+---
+
+### zip
+
+```scala
+def zip[R2, E2 <: Effect](
+  a: DBIOAction[R2, NoStream, E2]
+): DBIOAction[(R, R2), NoStream, E with E2]
+```
+
+Runs two actions and returns both results as a pair. Both actions run sequentially and share a session.
+
+```scala
+val (userCount, orderCount) = db.run(users.length.result.zip(orders.length.result))
+```
+
+---
+
+### asTry
+
+```scala
+def asTry: DBIOAction[Try[R], NoStream, E]
+```
+
+Converts a potentially failing action into one that always succeeds, wrapping the result in `scala.util.Try`. Use this when you want to handle errors inside the action composition rather than in the `Future` returned by `db.run`.
+
+```scala
+val safe: DBIO[Try[Int]] = users.delete.asTry
+```
+
+---
+
+### withPinnedSession
+
+```scala
+def withPinnedSession: DBIOAction[R, S, E]
+```
+
+Forces all sub-actions in a composite action to use the same database session. Slick normally acquires and releases sessions between primitive actions; pinning is required when you need to use session-scoped state (for example, temporary tables or `LAST_INSERT_ID()`).
+
+---
+
+### transactionally
+
+```scala
+// Extension method provided by the profile API
+def transactionally: DBIOAction[R, NoStream, E with Effect.Transactional]
+```
+
+Wraps the action in a database transaction. If the action fails, the transaction is rolled back. Returns a new action with `Effect.Transactional` added to the effect type.
+
+```scala
+val transfer = (for {
+  _ <- accounts.filter(_.id === fromId).map(_.balance).update(newFrom)
+  _ <- accounts.filter(_.id === toId).map(_.balance).update(newTo)
+} yield ()).transactionally
+```
+
+<Warning>
+  `transactionally` is an extension method from the profile API, not a member of `DBIOAction` itself. Import your profile's API to use it: `import slick.jdbc.H2Profile.api._`.
+</Warning>
+
+---
+
+### andFinally / cleanUp
+
+```scala
+def andFinally[E2 <: Effect](a: DBIOAction[?, NoStream, E2]): DBIOAction[R, S, E with E2]
+
+def cleanUp[E2 <: Effect](
+  f: Option[Throwable] => DBIOAction[?, NoStream, E2],
+  keepFailure: Boolean = true
+)(implicit executor: ExecutionContext): DBIOAction[R, S, E with E2]
+```
+
+`andFinally` always runs a cleanup action regardless of success or failure — analogous to `finally` in Scala. `cleanUp` is the more general form: the function receives `None` on success or `Some(error)` on failure and may decide what action to run in response.
+
+---
+
+### named
+
+```scala
+def named(name: String): DBIOAction[R, S, E]
+```
+
+Attaches a label to an action for logging and debugging. The name appears in Slick's log output when the action is executed.
+
+```scala
+users.result.named("load-all-users")
+```
+
+---
+
+## DBIO companion object
+
+The `DBIO` object is an alias for `DBIOAction`. Its factory methods create primitive actions.
+
+### DBIO.seq
+
+```scala
+def seq[E <: Effect](actions: DBIOAction[?, NoStream, E]*): DBIOAction[Unit, NoStream, E]
+```
+
+Runs a sequence of actions in order, discarding all intermediate results. The final result is `Unit`.
+
+```scala
+val setup = DBIO.seq(
+  schema.create,
+  users ++= Seq((1, "Alice"), (2, "Bob"))
+)
+```
+
+### DBIO.sequence
+
+```scala
+def sequence[R, M[+_] <: IterableOnce[?], E <: Effect](
+  in: M[DBIOAction[R, NoStream, E]]
+)(implicit cbf: Factory[R, M[R]]): DBIOAction[M[R], NoStream, E]
+```
+
+Transforms a collection of actions into a single action that collects all results. Preserves the collection type.
+
+```scala
+val ids: List[Int] = List(1, 2, 3)
+val actions: List[DBIO[Option[User]]] = ids.map(id => users.filter(_.id === id).result.headOption)
+val combined: DBIO[List[Option[User]]] = DBIO.sequence(actions)
+```
+
+### DBIO.successful
+
+```scala
+def successful[R](v: R): DBIOAction[R, NoStream, Effect]
+```
+
+Lifts a constant value into a `DBIOAction` that succeeds immediately without touching the database.
+
+```scala
+val action: DBIO[String] = DBIO.successful("hello")
+```
+
+### DBIO.failed
+
+```scala
+def failed(t: Throwable): DBIOAction[Nothing, NoStream, Effect]
+```
+
+Creates an action that always fails with the given `Throwable`.
+
+```scala
+val action = DBIO.failed(new IllegalStateException("abort"))
+```
+
+### DBIO.fold
+
+```scala
+def fold[T, E <: Effect](
+  actions: Seq[DBIOAction[T, NoStream, E]],
+  zero: T
+)(f: (T, T) => T)(implicit ec: ExecutionContext): DBIOAction[T, NoStream, E]
+```
+
+Runs actions in sequence and combines their results with a fold function, starting from `zero`.
+
+```scala
+val totalDeleted: DBIO[Int] =
+  DBIO.fold(deleteActions, 0)(_ + _)
+```
+
+<ParamField path="body.actions" type="Seq[DBIOAction[T, NoStream, E]]" required>
+  Sequence of actions to fold over. Each must produce the same result type `T`.
+</ParamField>
+
+<ParamField path="body.zero" type="T" required>
+  Initial accumulator value passed to the first call of `f`.
+</ParamField>
+
+<ParamField path="body.f" type="(T, T) => T" required>
+  Combining function. Receives the current accumulator and the latest action result.
+</ParamField>
+
+---
+
+## Effect types
+
+Effects are phantom types used to annotate what kind of database operations an action performs. They compose via intersection types.
+
+```scala
+trait Effect
+object Effect {
+  trait Read         extends Effect   // SELECT queries
+  trait Write        extends Effect   // INSERT, UPDATE, DELETE
+  trait Schema       extends Effect   // CREATE TABLE, DROP TABLE, ALTER TABLE
+  trait Transactional extends Effect  // Wrapped in a transaction
+  trait All extends Read with Write with Schema with Transactional
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="Effect.Read" icon="magnifying-glass">
+    Applied to `query.result` actions. Marks the action as a read-only database operation.
+  </Card>
+  <Card title="Effect.Write" icon="pen">
+    Applied to insert, update, and delete actions. Marks the action as mutating data.
+  </Card>
+  <Card title="Effect.Schema" icon="table">
+    Applied to DDL actions (`schema.create`, `schema.drop`). Marks the action as mutating schema.
+  </Card>
+  <Card title="Effect.Transactional" icon="arrows-rotate">
+    Added when wrapping an action with `.transactionally`. Useful for directing writes to a primary replica.
+  </Card>
+</CardGroup>
+
+Effects are contravariant on the `E` parameter, so a function accepting `DBIOAction[R, S, Effect.Read]` can only be called with actions that are read-only. The `DBIO[R]` alias uses `Effect.All`, which is compatible with all standard effects.
+
+```scala
+// Type-safe routing: only allow read actions on the read replica
+def runOnReplica[R](a: DBIOAction[R, NoStream, Effect.Read]): Future[R] =
+  replicaDb.run(a)
+
+// This compiles — query.result has Effect.Read
+runOnReplica(users.result)
+
+// This does NOT compile — delete has Effect.Write
+runOnReplica(users.delete)
+```
+
+---
+
+## Streaming
+
+Actions with a `Streaming[T]` result type can be consumed as a Reactive Streams `Publisher[T]` via `db.stream(action)` instead of being fully materialised in memory.
+
+```scala
+val publisher: DatabasePublisher[String] = db.stream(users.map(_.name).result)
+```
+
+<Tip>
+  Streaming is especially useful for large result sets. Use `db.stream` together with a Reactive Streams subscriber (or Akka Streams `Source.fromPublisher`) to process rows without loading them all into memory.
+</Tip>

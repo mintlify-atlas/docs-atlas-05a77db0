@@ -1,0 +1,216 @@
+---
+title: "slick-hikaricp connection pool configuration reference"
+description: "Configure Slick's HikariCP integration module with all available connection pool settings, connection timeouts, and JMX monitoring options."
+---
+
+The `slick-hikaricp` module integrates Slick with [HikariCP](https://github.com/brettwooldridge/HikariCP), a high-performance JDBC connection pool. When `slick-hikaricp` is on the classpath and `connectionPool = "HikariCP"` is set in your config, Slick automatically uses a `HikariDataSource` to manage connections. This is the recommended configuration for production applications.
+
+## Dependency
+
+<Tabs>
+  <Tab title="sbt">
+    ```scala
+    libraryDependencies += "com.typesafe.slick" %% "slick-hikaricp" % "@VERSION@"
+    ```
+  </Tab>
+  <Tab title="Maven">
+    ```xml
+    <dependency>
+      <groupId>com.typesafe.slick</groupId>
+      <artifactId>slick-hikaricp_2.13</artifactId>
+      <version>@VERSION@</version>
+    </dependency>
+    ```
+  </Tab>
+  <Tab title="Gradle">
+    ```groovy
+    implementation "com.typesafe.slick:slick-hikaricp_2.13:@VERSION@"
+    ```
+  </Tab>
+</Tabs>
+
+HikariCP itself is a transitive dependency and does not need to be added separately.
+
+---
+
+## Activation
+
+Set `connectionPool = "HikariCP"` (or the fully qualified class name `slick.jdbc.hikaricp.HikariCPJdbcDataSource$`) in your database configuration block. This is also the default when `slick-hikaricp` is on the classpath.
+
+```conf
+mydb {
+  connectionPool = "HikariCP"
+  driver         = "org.postgresql.Driver"
+  url            = "jdbc:postgresql://localhost/mydb"
+  user           = "myuser"
+  password       = "secret"
+}
+```
+
+---
+
+## Configuration reference
+
+All settings live inside the `db { ... }` block passed to `Database.forConfig`. Settings not listed here are passed through directly to HikariCP if they match HikariCP property names.
+
+### Thread pool and connection count
+
+<ParamField path="body.numThreads" type="number" default="20">
+  Number of threads in Slick's async executor thread pool. This controls the level of parallelism for database actions. See the [HikariCP pool sizing guide](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) for advice on choosing this value.
+</ParamField>
+
+<ParamField path="body.maxConnections" type="number" default="numThreads">
+  Maximum number of connections in the HikariCP pool (maps to `maximumPoolSize`). Slick also accepts the alias `maximumPoolSize` directly.
+</ParamField>
+
+<ParamField path="body.minConnections" type="number" default="numThreads">
+  Minimum number of idle connections to maintain in the pool (maps to `minimumIdle`). Slick also accepts the alias `minimumIdle` directly.
+</ParamField>
+
+<ParamField path="body.queueSize" type="number" default="1000">
+  Maximum size of the queue for database actions waiting for a thread. Set to `0` for direct hand-off (no queue), or `-1` for an unbounded queue (not recommended).
+</ParamField>
+
+---
+
+### Timeouts
+
+<ParamField path="body.connectionTimeout" type="number" default="30000">
+  Maximum time in milliseconds to wait for a connection from the pool before throwing an exception. HikariCP default is 30 000 ms (30 s).
+</ParamField>
+
+<ParamField path="body.validationTimeout" type="number" default="5000">
+  Maximum time in milliseconds that HikariCP will wait for a connection to be validated as alive. Must be less than `connectionTimeout`. HikariCP default is 5 000 ms.
+</ParamField>
+
+<ParamField path="body.idleTimeout" type="number" default="600000">
+  Maximum time in milliseconds that a connection is allowed to sit idle in the pool before being removed. Set to `0` to disable idle connection removal. HikariCP default is 600 000 ms (10 min).
+</ParamField>
+
+<ParamField path="body.maxLifetime" type="number" default="1800000">
+  Maximum lifetime in milliseconds of a connection in the pool. Connections older than this value are retired and replaced. Set slightly below any database- or infrastructure-imposed connection lifetime limits. HikariCP default is 1 800 000 ms (30 min).
+</ParamField>
+
+<ParamField path="body.leakDetectionThreshold" type="number" default="0">
+  Time in milliseconds that a connection can be borrowed from the pool before a leak warning is logged. Set to `0` to disable. Should be greater than the longest expected query duration.
+</ParamField>
+
+<ParamField path="body.keepAliveTime" type="number" default="0">
+  Time in milliseconds between keepalive pings on idle connections. Set to `0` to disable. Useful when network infrastructure (firewalls, load balancers) silently drops idle connections.
+</ParamField>
+
+<ParamField path="body.initializationFailTimeout" type="number" default="-1">
+  Controls pool behaviour during initialisation if a connection cannot be obtained. `-1` disables the check (pool starts regardless). `0` means Slick attempts to obtain a connection but does not wait. A positive value is the maximum milliseconds to wait. Replaces the deprecated `initializationFailFast` flag.
+</ParamField>
+
+---
+
+### Connection configuration
+
+<ParamField path="body.connectionTestQuery" type="string">
+  SQL query executed to validate connections. Required for JDBC drivers that do not support `Connection.isValid()`. Typical value: `"SELECT 1"`. When omitted, HikariCP uses the driver's `isValid` method.
+</ParamField>
+
+<ParamField path="body.connectionInitSql" type="string">
+  SQL statement executed once when a new connection is created. Use to set session-level properties (for example, `SET search_path TO myschema`).
+</ParamField>
+
+<ParamField path="body.poolName" type="string" default="config path">
+  Human-readable name for the pool, used in log output and JMX. Defaults to the Typesafe Config path used to load the database.
+</ParamField>
+
+<ParamField path="body.catalog" type="string">
+  Default catalog to set on connections obtained from the pool.
+</ParamField>
+
+<ParamField path="body.schema" type="string">
+  Default schema to set on connections obtained from the pool.
+</ParamField>
+
+<ParamField path="body.transactionIsolation" type="string">
+  Default transaction isolation level. Accepted values (without the `TRANSACTION_` prefix): `READ_UNCOMMITTED`, `READ_COMMITTED`, `REPEATABLE_READ`, `SERIALIZABLE`. Also accepted as `isolation`.
+</ParamField>
+
+<ParamField path="body.autoCommit" type="boolean" default="true">
+  Default auto-commit mode for connections. Slick manages transactions explicitly, so the pool's auto-commit setting only affects connections that Slick does not wrap in a transaction.
+</ParamField>
+
+<ParamField path="body.readOnly" type="boolean" default="false">
+  Sets all connections in the pool to read-only mode. Use with a read-replica datasource to prevent accidental writes.
+</ParamField>
+
+---
+
+### Driver and datasource
+
+<ParamField path="body.driver" type="string">
+  JDBC driver class name (e.g., `"org.postgresql.Driver"`). Used when `dataSourceClassName` is not set. Slick also accepts `driverClassName` as an alias.
+</ParamField>
+
+<ParamField path="body.url" type="string">
+  JDBC connection URL (e.g., `"jdbc:postgresql://localhost/mydb"`). Slick also accepts `jdbcUrl` as an alias.
+</ParamField>
+
+<ParamField path="body.user" type="string">
+  Database username. Slick also accepts `username`.
+</ParamField>
+
+<ParamField path="body.password" type="string">
+  Database password.
+</ParamField>
+
+<ParamField path="body.dataSourceClassName" type="string">
+  Fully qualified `DataSource` class name. Use instead of `driver` + `url` when the driver provides a native `DataSource` implementation. Slick also accepts `dataSourceClass`.
+</ParamField>
+
+---
+
+### Monitoring
+
+<ParamField path="body.registerMbeans" type="boolean" default="false">
+  When `true`, registers JMX MBeans for both Slick's `AsyncExecutor` (thread pool + queue) and HikariCP's pool metrics. Enables monitoring via tools such as JConsole or Prometheus JMX exporter.
+</ParamField>
+
+---
+
+## Complete example
+
+```conf
+myapp {
+  connectionPool      = "HikariCP"
+  driver              = "org.postgresql.Driver"
+  url                 = "jdbc:postgresql://db.example.com:5432/myapp"
+  user                = "appuser"
+  password            = "s3cret"
+
+  numThreads          = 10
+  maxConnections      = 50
+  minConnections      = 10
+
+  connectionTimeout   = 30000
+  validationTimeout   = 5000
+  idleTimeout         = 600000
+  maxLifetime         = 1800000
+
+  connectionTestQuery = "SELECT 1"
+  poolName            = "myapp-pool"
+  registerMbeans      = true
+}
+```
+
+```scala
+import slick.jdbc.PostgresProfile.api._
+
+val db = Database.forConfig("myapp")
+
+try {
+  val result = db.run(users.result)
+  // ...
+} finally {
+  db.close()
+}
+```
+
+<Tip>
+  Always call `db.close()` on application shutdown to release pool threads and connections. In Play or Akka applications, bind `db.close()` to the application lifecycle's stop hook.
+</Tip>

@@ -1,0 +1,254 @@
+---
+title: "How to define and manage database schemas in Slick"
+description: "Learn how to define Slick Table classes, map Scala types to database columns, set primary keys, foreign keys, and indexes for your schema."
+---
+
+Slick requires you to describe your database schema in Scala before you can write type-safe queries. You define a `Table` class for each table in your database, declare columns with their Scala types, and set up constraints like primary keys, foreign keys, and indexes. Slick uses this description both at query time—for type checking—and optionally for DDL generation.
+
+## Table row classes
+
+Every table is represented by a class that extends `Table[T]`, where `T` is the Scala type of a single row. The constructor takes a `Tag` (provided by Slick) and the table name. Each column is declared with the `column[T]` method, giving the Scala type and the database column name.
+
+```scala
+class Coffees(tag: Tag) extends Table[(String, Int, Double, Int, Int)](tag, "COFFEES") {
+  def name  = column[String]("COF_NAME", O.PrimaryKey)
+  def supID = column[Int]("SUP_ID")
+  def price = column[Double]("PRICE")
+  def sales = column[Int]("SALES", O.Default(0))
+  def total = column[Int]("TOTAL", O.Default(0))
+  def *     = (name, supID, price, sales, total)
+}
+```
+
+The `*` method defines the **default projection**: the set of columns returned when you query the table without an explicit `map`. Its type must match the table's type parameter.
+
+### Schema names
+
+If your database uses schemas, pass the schema name wrapped in `Some` as the second argument:
+
+```scala
+class Coffees(tag: Tag)
+  extends Table[(String, Int, Double, Int, Int)](tag, Some("MYSCHEMA"), "COFFEES") {
+  // ...
+}
+```
+
+## Supported column types
+
+Slick supports the following primitive types out of the box for JDBC-based databases (`JdbcProfile`):
+
+<CardGroup cols={2}>
+  <Card title="Numeric types">
+    `Byte`, `Short`, `Int`, `Long`, `BigDecimal`, `Float`, `Double`
+  </Card>
+  <Card title="LOB types">
+    `java.sql.Blob`, `java.sql.Clob`, `Array[Byte]`
+  </Card>
+  <Card title="Date and time types">
+    `java.sql.Date`, `java.sql.Time`, `java.sql.Timestamp`, and all `java.time.*` types
+  </Card>
+  <Card title="Other types">
+    `Boolean`, `String`, `Unit`, `java.util.UUID`
+  </Card>
+</CardGroup>
+
+Nullable columns are represented as `Option[T]`, where `T` is any supported primitive type.
+
+<Note>
+All operations on `Option` values use the database's null propagation semantics, which may differ from Scala's `Option` semantics. In particular, `None === None` evaluates to `None`, not `Some(true)`.
+</Note>
+
+## Column options
+
+Column options are passed after the column name and are accessed through the table's `O` object.
+
+<AccordionGroup>
+  <Accordion title="PrimaryKey">
+    Marks the column as a non-compound primary key in DDL statements.
+
+    ```scala
+    def id = column[Int]("id", O.PrimaryKey)
+    ```
+  </Accordion>
+  <Accordion title="AutoInc">
+    Marks the column as auto-incrementing. Slick also uses this metadata during inserts—many databases silently ignore non-AutoInc columns in returning clauses.
+
+    ```scala
+    def id = column[Int]("id", O.PrimaryKey, O.AutoInc)
+    ```
+  </Accordion>
+  <Accordion title="Default[T]">
+    Specifies a default value used only in DDL statements, so the database fills in the value when the column is omitted at insert time.
+
+    ```scala
+    def sales = column[Int]("SALES", O.Default(0))
+    ```
+  </Accordion>
+  <Accordion title="Unique">
+    Adds a uniqueness constraint in the DDL statement for this column.
+
+    ```scala
+    def email = column[String]("EMAIL", O.Unique)
+    ```
+  </Accordion>
+  <Accordion title="SqlType">
+    Overrides the database type used in DDL statements with a database-specific type name.
+
+    ```scala
+    def code = column[String]("CODE", O.SqlType("VARCHAR(20)"))
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Mapped tables with case classes
+
+You can map a table's `*` projection directly to a case class using either the `mapTo` macro or the `<>` operator.
+
+<Tabs>
+  <Tab title="mapTo macro">
+    The `mapTo` macro is the preferred approach. It automatically generates the bidirectional mapping at compile time:
+
+    ```scala
+    case class Person(id: Option[Int], first: String, last: String)
+
+    class People(tag: Tag) extends Table[Person](tag, "person") {
+      def id    = column[Int]("id", O.PrimaryKey, O.AutoInc)
+      def first = column[String]("first")
+      def last  = column[String]("last")
+      def *     = (id.?, first, last).mapTo[Person]
+    }
+    val people = TableQuery[People]
+    ```
+  </Tab>
+  <Tab title="<> operator">
+    Use the `<>` operator when `mapTo` is not applicable—for example with custom companion objects or non-standard constructors:
+
+    ```scala
+    case class User(id: Option[Int], first: String, last: String)
+
+    class Users(tag: Tag) extends Table[User](tag, "users") {
+      def id    = column[Int]("id", O.PrimaryKey, O.AutoInc)
+      def first = column[String]("first")
+      def last  = column[String]("last")
+      def *     = (id.?, first, last) <> ((User.apply _).tupled, User.unapply _)
+    }
+    val users = TableQuery[Users]
+    ```
+
+    <Note>
+    In Scala 3 (and Scala 2 with explicit companion objects), case class companions do not extend a function type, so `User.tupled` is unavailable. Use `(User.apply _).tupled` instead, or define `def tupled = (apply _).tupled` on the companion.
+    </Note>
+  </Tab>
+</Tabs>
+
+## TableQuery
+
+Every table class needs a companion `TableQuery` value to be used in queries and DDL:
+
+```scala
+val coffees = TableQuery[Coffees]
+```
+
+The `TableQuery[T]` syntax is a macro that expands to `new TableQuery(new T(_))`. You can also extend `TableQuery` to attach helper methods:
+
+```scala
+object coffees extends TableQuery(new Coffees(_)) {
+  val findByName = this.findBy(_.name)
+}
+```
+
+## Foreign keys and relationships
+
+Define a foreign key with the `foreignKey` method. It takes a constraint name, the referencing column(s), and the referenced `TableQuery`. A second argument list specifies the referenced column(s) and optional `onUpdate`/`onDelete` actions.
+
+```scala
+class Coffees(tag: Tag) extends Table[(String, Int, Double, Int, Int)](tag, "COFFEES") {
+  def name  = column[String]("COF_NAME", O.PrimaryKey)
+  def supID = column[Int]("SUP_ID")
+  def price = column[Double]("PRICE")
+  def sales = column[Int]("SALES", O.Default(0))
+  def total = column[Int]("TOTAL", O.Default(0))
+  def *     = (name, supID, price, sales, total)
+
+  def supplier = foreignKey("SUP_FK", supID, suppliers)(
+    _.id,
+    onUpdate = ForeignKeyAction.Restrict,
+    onDelete = ForeignKeyAction.Cascade
+  )
+  // compiles to SQL:
+  //   alter table "COFFEES" add constraint "SUP_FK" foreign key("SUP_ID")
+  //     references "SUPPLIERS"("SUP_ID")
+  //     on update RESTRICT on delete CASCADE
+}
+```
+
+You can also navigate to the related table in a query by using the foreign key as a join utility method:
+
+```scala
+def supplier2 = suppliers.filter(_.id === supID)
+```
+
+## Indexes and compound primary keys
+
+Use `primaryKey` to define a **compound** primary key (the `O.PrimaryKey` column option only handles single-column keys):
+
+```scala
+class A(tag: Tag) extends Table[(Int, Int)](tag, "a") {
+  def k1 = column[Int]("k1")
+  def k2 = column[Int]("k2")
+  def *  = (k1, k2)
+  def pk = primaryKey("pk_a", (k1, k2))
+  // compiles to SQL:
+  //   alter table "a" add constraint "pk_a" primary key("k1","k2")
+}
+```
+
+Non-primary indexes are defined with the `index` method. They are non-unique by default:
+
+```scala
+def idx = index("idx_a", (k1, k2), unique = true)
+// compiles to SQL:
+//   create unique index "idx_a" on "a" ("k1","k2")
+```
+
+Slick discovers all constraints by reflecting over methods with the appropriate return types. Override `tableConstraints` to customise this behaviour.
+
+## DDL: creating and dropping tables
+
+Call `.schema` on a `TableQuery` to get a `DDL` object, then call `.create`, `.createIfNotExists`, `.drop`, or `.dropIfExists` to produce an executable `DBIOAction`.
+
+<Steps>
+  <Step title="Combine schemas">
+    Concatenate multiple `DDL` objects with `++`. Slick handles cyclic dependencies and ensures the correct creation/drop order.
+
+    ```scala
+    val schema = coffees.schema ++ suppliers.schema
+    ```
+  </Step>
+  <Step title="Execute DDL actions">
+    Run the combined schema inside `DBIO.seq`:
+
+    ```scala
+    db.run(DBIO.seq(
+      schema.createIfNotExists,
+      // ... application logic ...
+      schema.dropIfExists
+    ))
+    ```
+  </Step>
+  <Step title="Inspect the generated SQL">
+    Use `.statements` to inspect the SQL without executing it:
+
+    ```scala
+    schema.create.statements.foreach(println)
+    schema.createIfNotExists.statements.foreach(println)
+    schema.truncate.statements.foreach(println)
+    schema.drop.statements.foreach(println)
+    schema.dropIfExists.statements.foreach(println)
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+Prefer `createIfNotExists` and `dropIfExists` over `create` and `drop` to make your setup scripts idempotent.
+</Tip>

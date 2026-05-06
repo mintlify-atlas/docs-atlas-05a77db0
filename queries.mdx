@@ -1,0 +1,263 @@
+---
+title: "Writing type-safe queries with Slick's collections API"
+description: "Use Slick's type-safe query DSL to filter, map, join, sort, group, and aggregate database rows with familiar Scala collections syntax."
+---
+
+Slick's query API lets you write database queries that look and feel like ordinary Scala collection operations. Under the hood, each operation builds a syntax tree that Slick compiles to SQL—meaning your queries are checked by the Scala compiler at the type level before they ever reach the database.
+
+## The lifted embedding
+
+Slick uses a technique called the *lifted embedding*: instead of working with plain Scala types (`Int`, `String`, `List[T]`), you work with types that are *lifted* into a `Rep[T]` constructor. This lifting is what lets Slick capture query computations and translate them to SQL.
+
+Compare plain Scala:
+
+```scala
+case class Coffee(name: String, price: Double)
+val coffees: List[Coffee] = // ...
+val l = coffees.filter(_.price > 8.0).map(_.name)
+//                        ^      ^          ^
+//                        Double Double     String
+```
+
+With Slick:
+
+```scala
+class Coffees(tag: Tag) extends Table[(String, Double)](tag, "COFFEES") {
+  def name  = column[String]("COF_NAME")
+  def price = column[Double]("PRICE")
+  def *     = (name, price)
+}
+val coffees = TableQuery[Coffees]
+
+val q = coffees.filter(_.price > 8.0).map(_.name)
+//                        ^       ^          ^
+//               Rep[Double]  Rep[Double]  Rep[String]
+```
+
+All plain types are lifted into `Rep`. The literal `8.0` is promoted to `Rep[Double]` by an implicit conversion because `>` on `Rep[Double]` expects `Rep[Double]` on the right-hand side. The table class itself is a subtype of `Rep[(String, Double)]`.
+
+<Warning>
+Use `===` instead of `==` for equality comparisons in Slick queries, and `=!=` instead of `!=` for inequality. The standard `==` and `!=` operators are defined on `Any` with incompatible semantics and cannot be overridden. Similarly, use Slick's `++` operator to concatenate `Rep[String]` values—not Scala's `+`, which works on `Any`.
+</Warning>
+
+## Sorting and filtering
+
+Slick provides the familiar collection methods for filtering and sorting, all returning a new `Query` of the same type.
+
+```scala
+val q1 = coffees.filter(_.supID === 101)
+// select "COF_NAME", "SUP_ID", "PRICE", "SALES", "TOTAL"
+//   from "COFFEES" where "SUP_ID" = 101
+
+val q2 = coffees.drop(10).take(5)
+// select ... from "COFFEES" limit 5 offset 10
+
+val q3 = coffees.sortBy(_.name.desc.nullsFirst)
+// select ... from "COFFEES" order by "COF_NAME" desc nulls first
+```
+
+### Conditional and optional filters
+
+`filterOpt` and `filterIf` let you build queries dynamically without manual `if/else` branching:
+
+```scala
+val optionFromPrice = Option(20.0)
+val optionToPrice: Option[Double] = None
+
+val q5 = coffees
+  .filterOpt(optionFromPrice)(_.price > _)
+  .filterOpt(optionToPrice)(_.price < _) // omitted because optionToPrice is None
+// select ... from "COFFEES" where "PRICE" > 20.0
+
+val isRoast = true
+val q6 = coffees
+  .filterIf(isRoast)(_.price > 11.0)
+// select ... from "COFFEES" where "PRICE" > 11.0
+```
+
+## Joins
+
+Slick supports two styles of join: *applicative* (explicit) and *monadic* (for-comprehension-based).
+
+<Tabs>
+  <Tab title="Applicative joins">
+    Applicative joins call a method (`join`, `joinLeft`, `joinRight`, `joinFull`) on the left query. They have the same restriction as SQL joins: the right-hand side may not depend on the left-hand side.
+
+    ```scala
+    val innerJoin = for {
+      (c, s) <- coffees join suppliers on (_.supID === _.id)
+    } yield (c.name, s.name)
+    // select x2."COF_NAME", x3."SUP_NAME"
+    //   from "COFFEES" x2 inner join "SUPPLIERS" x3
+    //   on x2."SUP_ID" = x3."SUP_ID"
+
+    val leftOuterJoin = for {
+      (c, s) <- coffees joinLeft suppliers on (_.supID === _.id)
+    } yield (c.name, s.map(_.name))
+    // left outer join — unmatched right rows are None
+
+    val rightOuterJoin = for {
+      (c, s) <- coffees joinRight suppliers on (_.supID === _.id)
+    } yield (c.map(_.name), s.name)
+
+    val fullOuterJoin = for {
+      (c, s) <- coffees joinFull suppliers on (_.supID === _.id)
+    } yield (c.map(_.name), s.map(_.name))
+    ```
+
+    <Note>
+    For left/right/full outer joins, the nullable side is wrapped in `Option`. Use `.map(_.column)` to extract values from the `Option`-lifted table reference.
+    </Note>
+  </Tab>
+  <Tab title="Monadic joins">
+    Monadic joins use `flatMap` (or for-comprehension generators). Adding a `filter` turns a cross join into an inner join:
+
+    ```scala
+    // Cross join
+    val monadicCrossJoin = for {
+      c <- coffees
+      s <- suppliers
+    } yield (c.name, s.name)
+    // select x2."COF_NAME", x3."SUP_NAME"
+    //   from "COFFEES" x2, "SUPPLIERS" x3
+
+    // Inner join (filter acts as ON clause)
+    val monadicInnerJoin = for {
+      c <- coffees
+      s <- suppliers if c.supID === s.id
+    } yield (c.name, s.name)
+    // select x2."COF_NAME", x3."SUP_NAME"
+    //   from "COFFEES" x2, "SUPPLIERS" x3
+    //   where x2."SUP_ID" = x3."SUP_ID"
+    ```
+
+    Monadic joins are compiled to applicative (SQL) joins. If Slick cannot translate a particular monadic join, it fails at runtime.
+  </Tab>
+</Tabs>
+
+## Aggregations
+
+<Steps>
+  <Step title="Scalar aggregates on a single column">
+    Map to a single column first, then call an aggregate method:
+
+    ```scala
+    val q = coffees.map(_.price)
+
+    val q1 = q.min  // select min(x4."PRICE") from "COFFEES" x4
+    val q2 = q.max  // select max(x4."PRICE") from "COFFEES" x4
+    val q3 = q.sum  // select sum(x4."PRICE") from "COFFEES" x4
+    val q4 = q.avg  // select avg(x4."PRICE") from "COFFEES" x4
+    ```
+  </Step>
+  <Step title="Whole-table aggregates">
+    `length` and `exists` work on any query:
+
+    ```scala
+    val q1 = coffees.length  // select count(1) from "COFFEES"
+    val q2 = coffees.exists  // select exists(select * from "COFFEES")
+    ```
+  </Step>
+  <Step title="groupBy">
+    `groupBy` works like its Scala collections counterpart. Flatten the nested queries immediately by aggregating:
+
+    ```scala
+    val q = (for {
+      c <- coffees
+      s <- c.supplier
+    } yield (c, s)).groupBy(_._1.supID)
+
+    val q2 = q.map { case (supID, css) =>
+      (supID, css.length, css.map(_._1.price).avg)
+    }
+    // select x2."SUP_ID", count(1), avg(x2."PRICE")
+    //   from "COFFEES" x2, "SUPPLIERS" x3
+    //   where x3."SUP_ID" = x2."SUP_ID"
+    //   group by x2."SUP_ID"
+    ```
+  </Step>
+</Steps>
+
+## Projection with map
+
+Use `map` to select specific columns or compute derived values. The result type follows the structure of the mapped expression:
+
+```scala
+val q = coffees.map(_.price)
+val action = q.result
+val result: Future[Seq[Double]] = db.run(action)
+val sql = action.statements.head
+```
+
+Call `.result` on any `Query` to get a `DBIOAction` that can be executed.
+
+## Subqueries
+
+Slick queries can be used as subqueries inside other queries. For example, deleting rows whose ID appears in a subquery:
+
+```scala
+val q = coffees filter { coffee =>
+  coffee.supID in (
+    coffee.supplier filter { _.name === "Delete Me" } map { _.id }
+  )
+}
+val action = q.delete
+```
+
+## Unions
+
+Two compatible queries can be combined with `union` (deduplicating) or `++` / `unionAll` (preserving duplicates):
+
+```scala
+val q1 = coffees.filter(_.price < 8.0)
+val q2 = coffees.filter(_.price > 9.0)
+
+val unionQuery    = q1 union q2  // deduplicates
+val unionAllQuery = q1 ++ q2     // keeps duplicates, more efficient
+```
+
+## Compiled queries
+
+Slick re-compiles a parameterized query into a syntax tree every time you call the function that builds it. Use `Compiled` to compile the query once and reuse the compiled form for multiple executions:
+
+```scala
+def userNameByIDRange(min: Rep[Int], max: Rep[Int]) =
+  for {
+    u <- users if u.id >= min && u.id < max
+  } yield u.first
+
+val userNameByIDRangeCompiled = Compiled(userNameByIDRange _)
+
+// Compiled only once; invoked with different parameters:
+val namesAction1 = userNameByIDRangeCompiled(2, 5).result
+val namesAction2 = userNameByIDRangeCompiled(1, 3).result
+// Also works for .insert, .update and .delete
+```
+
+`take` and `drop` require `ConstColumn[Long]` parameters, not plain `Rep[Long]`, because the value must be known when the query is prepared:
+
+```scala
+val userPaged = Compiled(
+  (d: ConstColumn[Long], t: ConstColumn[Long]) => users.drop(d).take(t)
+)
+
+val usersAction1 = userPaged(2, 1).result
+val usersAction2 = userPaged(1, 3).result
+```
+
+You can also wrap an entire `TableQuery` with `Compiled` to use it for compiled inserts:
+
+```scala
+val userCompiled = Compiled(users)
+userCompiled += User(None, "John", "Doe")
+```
+
+## Query composition
+
+Queries are ordinary Scala values; you can store, pass, and combine them freely before calling `.result`. This makes it straightforward to build reusable query fragments:
+
+```scala
+val baseQuery   = coffees.filter(_.price > 5.0)
+val cheapQuery  = baseQuery.filter(_.price < 8.0).sortBy(_.name)
+val expQuery    = baseQuery.filter(_.price >= 8.0).sortBy(_.price.desc)
+```

@@ -1,0 +1,264 @@
+---
+title: 'From ORM to Slick: a functional relational mapping guide'
+description: 'Understand the differences between traditional ORM libraries and Slick functional relational mapping model, and how to migrate your patterns.'
+keywords: ['orm', 'hibernate', 'jpa', 'functional relational mapping', 'frm', 'migration', 'n+1', 'lazy loading']
+---
+
+Slick is not an object-relational mapper. It does not expose a mutable object graph, manage entity lifecycles, or lazily traverse associations. Instead, Slick is a Functional Relational Mapper (FRM): it maps relational data onto immutable Scala values and gives you explicit, composable control over when and how data is fetched. If you are coming from Hibernate, JPA, or a similar ORM, the mental model shift is significant — but the result is code that is easier to reason about, free from the N+1 problem by design, and immune to many common ORM pitfalls.
+
+## ORM vs FRM: key differences
+
+<CardGroup cols={2}>
+  <Card title="No lazy loading" icon="ban">
+    Slick never implicitly fetches data. Every database query is explicit. You write a query and call `db.run(...)` — there is no hidden round trip.
+  </Card>
+  <Card title="No entity lifecycle" icon="ban">
+    There is no "managed", "detached", or "transient" state. Results are plain Scala values (tuples or case classes). Modifying them does not automatically sync back to the database.
+  </Card>
+  <Card title="No read or write cache" icon="ban">
+    Slick does not maintain a first-level or second-level cache. Running the same query twice fetches from the database twice. Use transactions for consistency across queries.
+  </Card>
+  <Card title="Queries are values" icon="check">
+    A Slick query is just a Scala value of type `Query[E, U, C]`. Nothing executes until you call `db.run(query.result)`. This makes queries composable and easy to pass around.
+  </Card>
+</CardGroup>
+
+---
+
+## Mapping: entity → Table + case class
+
+In an ORM you annotate a mutable class to declare the mapping between Java objects and database rows. In Slick you define an immutable `Table` subclass that describes the schema, and optionally project rows onto a case class.
+
+<Tabs>
+  <Tab title="ORM (JPA)">
+    ```java
+    @Entity
+    @Table(name = "PERSON")
+    public class Person {
+        @Id @GeneratedValue
+        private int id;
+        private String name;
+        private int age;
+
+        @ManyToOne
+        @JoinColumn(name = "ADDRESS_ID")
+        private Address address;
+
+        // getters, setters ...
+    }
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    case class Person(id: Int, name: String, age: Int, addressId: Int)
+
+    class People(tag: Tag) extends Table[Person](tag, "PERSON") {
+      def id        = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+      def name      = column[String]("NAME")
+      def age       = column[Int]("AGE")
+      def addressId = column[Int]("ADDRESS_ID")
+      def *         = (id, name, age, addressId).mapTo[Person]
+      def address   = foreignKey("ADDRESS", addressId, addresses)(_.id)
+    }
+
+    val people = TableQuery[People]
+    ```
+
+    The `Table` class describes the schema. The case class is a plain Scala value — it has no knowledge of the database and carries no ORM annotations.
+  </Tab>
+</Tabs>
+
+---
+
+## The N+1 problem
+
+This is where ORMs cause the most production pain, and where Slick takes a fundamentally different approach.
+
+With an ORM, traversing an association on each element of a list leads to N+1 database round trips — one to fetch the list, and one per element to load the related object:
+
+```scala
+// ORM: N+1 queries — one per person to load their address
+val people = orm.getByIds(Seq(2, 99, 17, 234))
+val addresses = people.map(_.address) // triggers N queries
+```
+
+ORMs work around this with prefetch hints, but they require you to declare your access pattern in advance and are easy to forget.
+
+Slick avoids this entirely. You compose queries — no data is fetched until you call `db.run`:
+
+```scala
+// Slick: one query, zero hidden round trips
+val addressesQuery = people
+  .filter(_.id inSet Set(2, 99, 17, 234))
+  .join(addresses).on(_.addressId === _.id)
+  .map(_._2)
+
+val result: Future[Seq[Address]] = db.run(addressesQuery.result)
+```
+
+<Tip>
+Because Slick queries are composable values, you can factor out join conditions, filters, and projections into reusable functions. This lets you build query libraries that avoid N+1 at the architectural level — not just on a case-by-case basis.
+</Tip>
+
+---
+
+## Associations: lazy relations → explicit joins
+
+ORMs let you define relationships as fields on entities and navigate them with property access. Slick has no equivalent of that. Instead, you express associations as query compositions.
+
+<Tabs>
+  <Tab title="ORM pattern">
+    ```scala
+    // ORM: relationship defined on the entity
+    case class Person(id: Int, name: String, address: Address)
+
+    // Navigation happens at the call site — may trigger a query
+    val person = orm.getById(2)
+    val city = person.address.city
+    ```
+  </Tab>
+  <Tab title="Slick pattern">
+    ```scala
+    // Slick: relationship defined as a reusable query extension
+    implicit class PeopleExtensions[C[_]](q: Query[People, Person, C]) {
+      def withAddress = q.join(addresses).on(_.addressId === _.id)
+    }
+
+    // Access at the call site is always explicit
+    val result: Future[(Person, Address)] =
+      db.run(people.filter(_.id === 2).withAddress.result.head)
+    ```
+
+    The `withAddress` extension can be reused across your codebase. The join condition is defined once and composed wherever it is needed.
+  </Tab>
+</Tabs>
+
+---
+
+## Writes: mutable objects → declarative updates
+
+In an ORM, you mutate a managed object and call `save` or rely on automatic dirty tracking:
+
+```scala
+// ORM: mutate, then save
+val person = orm.getById(5)
+person.name = "C. Vogt"
+person.age  = 12345
+session.save()
+```
+
+In Slick, you declare what to update and which rows to target. No object needs to be loaded first:
+
+```scala
+// Slick: filter, project, update — one round trip, no caching
+people
+  .filter(_.id === 5)
+  .map(p => (p.name, p.age))
+  .update(("C. Vogt", 12345))
+```
+
+The same query syntax works for inserts and deletes:
+
+```scala
+// Insert
+people.map(p => (p.name, p.age)) += ("S. Zeiger", 54321)
+
+// Delete
+people.filter(_.id === 5).delete
+```
+
+---
+
+## Transactions
+
+<Tabs>
+  <Tab title="ORM (unit of work)">
+    ```java
+    // JPA: implicit transaction tied to entity manager session
+    EntityManager em = emf.createEntityManager();
+    em.getTransaction().begin();
+    em.persist(person);
+    em.getTransaction().commit();
+    em.close();
+    ```
+  </Tab>
+  <Tab title="Slick">
+    ```scala
+    // Slick: explicit transaction using .transactionally
+    val action = (for {
+      _ <- people += (0, "A. Name", 30, 1)
+      _ <- addresses += (0, "Main St", "Springfield")
+    } yield ()).transactionally
+
+    db.run(action)
+    ```
+
+    Wrap any sequence of `DBIO` actions with `.transactionally` to run them in a single database transaction. If any action fails, the whole transaction is rolled back.
+  </Tab>
+</Tabs>
+
+---
+
+## Relationships: no hard-coded patterns
+
+ORMs provide built-in support for one-to-many and many-to-many relationships configured in central mapping files. In Slick, all relationship patterns are just composable query fragments. You implement exactly the pattern you need using ordinary Scala abstractions:
+
+```scala
+// One-to-many: people with their addresses
+val peopleWithAddresses = people join addresses on (_.addressId === _.id)
+
+// Many-to-many: example through an association table
+val actorsInFilms =
+  actors
+    .join(filmActors).on(_.id === _.actorId)
+    .join(films).on(_._2.filmId === _.id)
+    .map { case ((actor, _), film) => (actor.name, film.title) }
+```
+
+Relationships spanning multiple tables, filtered associations, and polymorphic joins are all expressible with the same composable query API.
+
+---
+
+## Inheritance
+
+Slick does not support ORM-style table inheritance strategies (single-table, joined, or table-per-class). The relational model does not have inheritance, and Slick reflects that closely.
+
+In most cases, ORM inheritance can be replaced by composition:
+
+- Instead of "a Manager *is a* Person", model it as "a Manager *has a* Person role via a foreign key".
+- Use query composition to factor out shared filtering logic rather than relying on class hierarchies.
+
+---
+
+## Code generation
+
+Slick includes a code generator that reads your live database schema and produces `Table` definitions automatically. This replaces the ORM mapping configuration:
+
+```bash
+sbt "runMain slick.codegen.SourceCodeGenerator \
+  slick.jdbc.H2Profile \
+  org.h2.Driver \
+  jdbc:h2:mem:mydb \
+  src/main/scala \
+  com.example.db"
+```
+
+The generator is fully customizable. You can extend it to produce case classes, relationship accessors, or any other code that matches your project structure.
+
+---
+
+## When to use Slick vs other options
+
+<CardGroup cols={2}>
+  <Card title="Use Slick when" icon="check">
+    - You want type-safe, composable queries checked at compile time
+    - You need fine-grained control over what data is fetched and when
+    - You want to avoid hidden N+1 queries and implicit database round trips
+    - You are comfortable thinking in terms of SQL and relational data
+  </Card>
+  <Card title="Consider alternatives when" icon="circle-info">
+    - You need full ORM features like dirty tracking or transparent lazy loading
+    - Your team is more productive with plain SQL strings (consider Slick's Plain SQL API or Doobie)
+    - You need a schema migration tool (pair Slick with Flyway or Liquibase)
+  </Card>
+</CardGroup>

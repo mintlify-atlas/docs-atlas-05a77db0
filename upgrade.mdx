@@ -1,0 +1,165 @@
+---
+title: 'Slick upgrade guide: compatibility and breaking changes'
+description: 'Understand Slick binary compatibility policy and follow step-by-step upgrade instructions when moving between major Slick versions.'
+keywords: ['upgrade', 'migration', 'compatibility', 'binary compatibility', 'breaking changes', 'scala 3']
+---
+
+Slick follows a clear versioning and compatibility policy so you can upgrade confidently within a major release line and know exactly what to expect when moving to a new major version. Version numbers take the form `epoch.major.minor` (for example, `3.5.0`), and compatibility guarantees depend on which part of the version changes.
+
+## Compatibility policy
+
+### Binary compatibility
+
+Backward binary compatibility is guaranteed between releases that share the same epoch and major version. This means you can use `3.5.1` as a drop-in replacement for `3.5.0`, but upgrading from `3.4.x` to `3.5.0` may require recompilation.
+
+The `slick-codegen` module is **excluded** from the binary compatibility guarantee. Because code generation typically runs at compile time rather than at runtime, it does not follow the same backward compatibility rules as the core library.
+
+<Note>
+Release candidates carry the same compatibility guarantees as the final release they precede. Milestone (`M`) and snapshot builds carry **no compatibility guarantees** of any kind.
+</Note>
+
+### Source compatibility
+
+Slick aims to preserve source compatibility within the same major version. When a feature is deprecated, it is kept for at least one full major release cycle before removal. For example, a feature deprecated in `3.4.0` will not be removed before `3.5.0`. Some changes cannot follow this deprecation cycle, so always review the upgrade notes before bumping your version.
+
+---
+
+## Upgrade from 3.4.x to 3.5.0
+
+<Steps>
+  <Step title="Update SynchronousDatabaseAction usages">
+    `SynchronousDatabaseAction` now has **5 type parameters** instead of 4. If you have extended or directly referenced this type in a custom profile or database driver, you will need to add the new type parameter.
+
+    ```scala
+    // Before (3.4.x)
+    class MyAction extends SynchronousDatabaseAction[R, S, B, E] { ... }
+
+    // After (3.5.0)
+    class MyAction extends SynchronousDatabaseAction[R, S, B, E, T] { ... }
+    ```
+
+    See [slick-pg #651](https://github.com/tminglei/slick-pg/pull/651/files) for a real-world migration example.
+  </Step>
+
+  <Step title="Update MappedProjection usages">
+    `MappedProjection` now has **1 type parameter** instead of 2. The second parameter (the type being converted from) has been removed.
+
+    ```scala
+    // Before (3.4.x)
+    val projection: MappedProjection[CaseClass, (Int, String)] = ...
+
+    // After (3.5.0)
+    val projection: MappedProjection[CaseClass] = ...
+    ```
+  </Step>
+
+  <Step title="Update ResultConverter overrides (if applicable)">
+    `ResultConverter` is an internal interface used by profiles to convert between JDBC values and application types. If you have extended a profile or written a custom one, the `set` method now takes an additional `offset: Int` parameter to support multi-row inserts.
+
+    ```scala
+    // Before (3.4.x)
+    override def set(value: T, pp: PositionedParameters): Unit = ...
+
+    // After (3.5.0)
+    override def set(value: T, pp: PositionedParameters, offset: Int): Unit = ...
+    ```
+
+    For most custom converters that deal with a fixed number of SQL placeholders, pass `0` for the offset.
+  </Step>
+
+  <Step title="Remove scala-collection-compat (Scala 2.13+)">
+    Slick 3.5.x drops the `scala-collection-compat` dependency for Scala 2.13 and later. If your project was relying on this transitively, add it explicitly:
+
+    ```scala
+    "org.scala-lang.modules" %% "scala-collection-compat" % "2.10.0"
+    ```
+
+    If you can, migrate your own code away from `scala-collection-compat` instead.
+  </Step>
+</Steps>
+
+---
+
+## Upgrade from 3.3.x to 3.4.0
+
+<Steps>
+  <Step title="Review dependency version changes">
+    Slick 3.4.0 updates several upstream dependencies. If you declare these yourself, align your versions:
+
+    | Dependency | Slick 3.3 | Slick 3.4 |
+    |---|---|---|
+    | `com.typesafe:config` | 1.3.2 | 1.4.2 |
+    | `com.zaxxer:HikariCP` | 3.2.0 | 4.0.3 |
+    | `org.scala-lang.modules:scala-collection-compat` | 2.0.0 | 2.6.0 |
+
+    HikariCP 4.x contains breaking changes from 3.x; see the [HikariCP changelog](https://github.com/brettwooldridge/HikariCP/blob/dev/CHANGES) for details.
+  </Step>
+
+  <Step title="Review AsyncExecutor configuration">
+    The default constructor arguments for `AsyncExecutor` have changed to prevent potential deadlocks. This is a drop-in replacement in most cases, but test your application's performance and concurrency behavior after upgrading, especially if you use transactions with connection pools of limited size.
+  </Step>
+
+  <Step title="Review PostgreSQL java.time mappings">
+    Two PostgreSQL-specific `java.time` mapping behaviors changed:
+
+    - `java.time.Instant.MIN` and `java.time.Instant.MAX` now correctly map to `-infinity` and `infinity` in PostgreSQL.
+    - The timezone portion of `java.time.Instant` is now handled differently.
+
+    If you rely on these values in existing data, verify that stored and retrieved values still round-trip correctly after upgrading.
+  </Step>
+</Steps>
+
+---
+
+## Upgrade from 3.2.x to 3.3.0
+
+### `java.time` column support
+
+Slick 3.3.0 adds built-in support for `java.time` types in column definitions. If you already defined custom `MappedColumnType` mappings for any of the following types, the built-in mappings will take precedence:
+
+`Instant`, `LocalDate`, `LocalTime`, `LocalDateTime`, `OffsetTime`, `OffsetDateTime`, `ZonedDateTime`
+
+Review your custom mappings against the built-in formats to confirm that stored data still reads back correctly. The formats differ by database profile. For full details see the [Slick 3.3 date/time documentation](https://scala-slick.org/doc/3.3.0/datetimetypes.html).
+
+---
+
+## Upgrade from 3.1.x to 3.2.0
+
+### `driver` renamed to `profile`
+
+Slick's `driver` concept was renamed to `profile` to reduce confusion with JDBC drivers. The old names remain available as deprecated aliases, but you should migrate your code:
+
+```scala
+// Before (3.1.x)
+import slick.driver.H2Driver.api._
+
+// After (3.2.x)
+import slick.jdbc.H2Profile.api._
+```
+
+Configuration keys (e.g., in `DatabaseConfig`) also changed from `driver` to `profile`. The old keys still work but generate runtime warnings.
+
+### Slick Extensions merged into core
+
+The separate `slick-extensions` package no longer exists. `OracleProfile`, `DB2Profile`, and `SQLServerProfile` are now part of core Slick:
+
+```scala
+import slick.jdbc.OracleProfile.api._
+import slick.jdbc.DB2Profile.api._
+import slick.jdbc.SQLServerProfile.api._
+```
+
+---
+
+## Scala 3 migration
+
+Slick 3.5.0 introduced Scala 3 support alongside continued Scala 2 support. If you are migrating your entire codebase to Scala 3, the following resources are useful:
+
+<CardGroup cols={2}>
+  <Card title="Scala 3 Migration Guide" icon="arrow-right-arrow-left" href="https://docs.scala-lang.org/scala3/guides/migration/compatibility-intro.html">
+    Compatibility overview and step-by-step migration instructions from the Scala team.
+  </Card>
+  <Card title="Scala 3 Language Reference" icon="book" href="https://docs.scala-lang.org/scala3/reference/">
+    Complete reference for new and changed language features in Scala 3.
+  </Card>
+</CardGroup>

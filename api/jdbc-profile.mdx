@@ -1,0 +1,268 @@
+---
+title: "JdbcProfile and JDBC backend complete API reference"
+description: "Reference for Slick's JdbcProfile, covering the Database backend, JDBC-specific column types, JdbcType, and profile-level configuration."
+---
+
+`JdbcProfile` is the base trait for all database-specific profiles in Slick that communicate over JDBC. It assembles the query compilers, type mappings, backend, and action system into a coherent API. Most application code interacts with a concrete sub-profile (such as `PostgresProfile` or `H2Profile`), but the types and methods documented here are available across all JDBC-backed databases.
+
+## JdbcProfile extends SqlProfile
+
+```scala
+trait JdbcProfile extends SqlProfile
+  with JdbcActionComponent
+  with JdbcInvokerComponent
+  with JdbcTypesComponent
+  with JdbcModelComponent
+```
+
+`JdbcProfile` inherits from `SqlProfile`, which in turn inherits from `RelationalProfile` and `BasicProfile`. It adds JDBC-specific concerns: the `JdbcBackend`, column type mappings via `JdbcType[T]`, insert/update/delete action builders, and the DDL builder.
+
+---
+
+## Database object
+
+The `Database` type represents a pool of JDBC connections managed by Slick. Obtain one through the factory methods below, and call `db.close()` when the application shuts down.
+
+### Database.forConfig
+
+```scala
+Database.forConfig(path: String, config: Config = ConfigFactory.load()): Database
+```
+
+Reads connection settings from a Typesafe Config file (typically `application.conf`). The `path` argument is the key inside the config where the database block is defined.
+
+```conf
+mydb {
+  profile   = "slick.jdbc.PostgresProfile$"
+  db {
+    driver    = "org.postgresql.Driver"
+    url       = "jdbc:postgresql://localhost/mydb"
+    user      = "myuser"
+    password  = "secret"
+    numThreads = 10
+  }
+}
+```
+
+```scala
+import slick.jdbc.PostgresProfile.api._
+
+val db = Database.forConfig("mydb.db")
+```
+
+<ParamField path="body.path" type="String" required>
+  Dot-separated path to the database config block within the Config object.
+</ParamField>
+
+<ParamField path="body.config" type="Config" default="ConfigFactory.load()">
+  Typesafe Config instance to read from. Defaults to the application's merged configuration.
+</ParamField>
+
+---
+
+### Database.forURL
+
+```scala
+Database.forURL(
+  url: String,
+  user: String = null,
+  password: String = null,
+  prop: Properties = null,
+  driver: String = null,
+  executor: AsyncExecutor = AsyncExecutor.default(),
+  keepAliveConnection: Boolean = false,
+  classLoader: ClassLoader = ClassLoaderUtil.defaultClassLoader
+): Database
+```
+
+Creates a `Database` that opens connections using `java.sql.DriverManager`. Suitable for simple setups where you do not need a connection pool.
+
+```scala
+val db = Database.forURL(
+  "jdbc:h2:mem:test;DB_CLOSE_DELAY=-1",
+  driver = "org.h2.Driver"
+)
+```
+
+<ParamField path="body.url" type="String" required>
+  JDBC connection URL.
+</ParamField>
+
+<ParamField path="body.user" type="String">
+  Database username.
+</ParamField>
+
+<ParamField path="body.password" type="String">
+  Database password.
+</ParamField>
+
+<ParamField path="body.driver" type="String">
+  Fully qualified JDBC driver class name. Optional if the driver is already registered with `DriverManager`.
+</ParamField>
+
+<ParamField path="body.keepAliveConnection" type="Boolean" default="false">
+  When `true`, one additional connection is kept open permanently. Useful for named in-memory databases (e.g., H2 `mem:`) that disappear when all connections close.
+</ParamField>
+
+---
+
+### Database.forDataSource
+
+```scala
+Database.forDataSource(
+  ds: DataSource,
+  maxConnections: Option[Int],
+  executor: AsyncExecutor = AsyncExecutor.default(),
+  keepAliveConnection: Boolean = false
+): Database
+```
+
+Wraps an existing `javax.sql.DataSource`. Use this when you manage the connection pool externally (e.g., with a container-provided datasource or a third-party pool).
+
+<ParamField path="body.ds" type="DataSource" required>
+  The datasource to wrap.
+</ParamField>
+
+<ParamField path="body.maxConnections" type="Option[Int]" required>
+  Maximum connections the datasource can provide. Slick uses this to prevent deadlocks in its scheduler. Pass `None` if there is no hard limit.
+</ParamField>
+
+---
+
+## JdbcType[T]
+
+```scala
+trait JdbcType[T] extends TypedType[T]
+
+type ColumnType[T]     = JdbcType[T]
+type BaseColumnType[T] = JdbcType[T] & BaseTypedType[T]
+```
+
+`JdbcType[T]` is Slick's bridge between a Scala type `T` and a JDBC `java.sql.Types` constant. Every column definition resolves to a `JdbcType` instance at compile time via an implicit `BaseColumnType[T]`.
+
+### Built-in JDBC type mappings
+
+| Scala type | JDBC type | SQL type |
+|------------|-----------|----------|
+| `Boolean` | `BOOLEAN` | `BOOLEAN` |
+| `Byte` | `TINYINT` | `TINYINT` |
+| `Short` | `SMALLINT` | `SMALLINT` |
+| `Int` | `INTEGER` | `INTEGER` |
+| `Long` | `BIGINT` | `BIGINT` |
+| `Float` | `FLOAT` | `FLOAT` |
+| `Double` | `DOUBLE` | `DOUBLE` |
+| `BigDecimal` | `DECIMAL` | `DECIMAL` |
+| `String` | `VARCHAR` | `VARCHAR` |
+| `Array[Byte]` | `BLOB` | `BLOB` / `BYTEA` |
+| `java.sql.Date` | `DATE` | `DATE` |
+| `java.sql.Time` | `TIME` | `TIME` |
+| `java.sql.Timestamp` | `TIMESTAMP` | `TIMESTAMP` |
+| `java.util.UUID` | `VARCHAR` | `UUID` (profile-dependent) |
+| `Option[T]` | Same as `T` | Nullable version of `T` |
+
+Concrete profiles may override some mappings. For example, `PostgresProfile` maps `UUID` to the native PostgreSQL `UUID` type rather than `VARCHAR`.
+
+### Custom type mappings
+
+Use `MappedColumnType.base` to map custom Scala types to existing JDBC types:
+
+```scala
+import slick.jdbc.H2Profile.api._
+
+case class Currency(code: String)
+
+implicit val currencyMapper =
+  MappedColumnType.base[Currency, String](_.code, Currency(_))
+
+class Prices(tag: Tag) extends Table[(Int, Currency)](tag, "PRICES") {
+  def id       = column[Int]("ID", O.PrimaryKey)
+  def currency = column[Currency]("CURRENCY")
+  def *        = (id, currency)
+}
+```
+
+---
+
+## Action types
+
+`JdbcProfile` exposes typed actions for each DML operation. All are `DBIOAction` subtypes that carry appropriate `Effect` markers.
+
+| Operation | Action type | Effect |
+|-----------|-------------|--------|
+| `query.result` | `DBIOAction[Seq[U], Streaming[U], Effect.Read]` | `Effect.Read` |
+| `table += row` | `DBIOAction[Int, NoStream, Effect.Write]` | `Effect.Write` |
+| `table ++= rows` | `DBIOAction[Option[Int], NoStream, Effect.Write]` | `Effect.Write` |
+| `query.update(row)` | `DBIOAction[Int, NoStream, Effect.Write]` | `Effect.Write` |
+| `query.delete` | `DBIOAction[Int, NoStream, Effect.Write]` | `Effect.Write` |
+| `schema.create` | `DBIOAction[Unit, NoStream, Effect.Schema]` | `Effect.Schema` |
+
+---
+
+## insertOrUpdate (upsert)
+
+```scala
+// Extension method on TableQuery via the profile API
+def insertOrUpdate(value: U): DBIOAction[Int, NoStream, Effect.Write]
+```
+
+Performs an upsert: inserts the row if the primary key does not exist, updates it if it does. Support varies by database:
+
+- **Supported:** H2, PostgreSQL, MySQL, SQLite, SQL Server
+- **Unsupported:** Oracle, DB2 (will throw at runtime or fall back to check-then-insert)
+
+```scala
+val action = users.insertOrUpdate(User(id = 1, name = "Alice"))
+db.run(action)
+```
+
+<Note>
+  Check `profile.capabilities.contains(JdbcCapabilities.insertOrUpdate)` at startup to verify that the target database supports native upsert.
+</Note>
+
+---
+
+## Batch inserts
+
+```scala
+// Extension method on TableQuery
+def ++=(rows: Iterable[U]): DBIOAction[Option[Int], NoStream, Effect.Write]
+```
+
+Inserts multiple rows in a single batch operation, which is significantly more efficient than issuing individual `INSERT` statements. Returns the total number of inserted rows wrapped in `Option` (the value may be `None` if the JDBC driver does not report batch update counts).
+
+```scala
+val newUsers = Seq(
+  (0, "Alice"),
+  (0, "Bob"),
+  (0, "Carol")
+)
+
+db.run(users ++= newUsers)
+```
+
+<Tip>
+  For very large datasets, consider chunking your data into batches of a few hundred to a few thousand rows to avoid memory pressure and overly large SQL statements.
+</Tip>
+
+---
+
+## Profile-specific SQL generation
+
+Each concrete profile overrides the query compiler pipeline to produce correct SQL for its target database. The compiler components are exposed as lazy vals:
+
+```scala
+// From JdbcProfile
+lazy val queryCompiler  : QueryCompiler  // SELECT generation
+lazy val updateCompiler : QueryCompiler  // UPDATE generation
+lazy val deleteCompiler : QueryCompiler  // DELETE generation
+lazy val insertCompiler : QueryCompiler  // INSERT generation
+lazy val upsertCompiler : QueryCompiler  // INSERT ... ON CONFLICT generation
+```
+
+You can inspect generated SQL without executing it using `query.result.statements` (returns an `Iterable[String]`):
+
+```scala
+val q = users.filter(_.name === "Alice")
+println(q.result.statements.head)
+// SELECT "ID", "NAME" FROM "USERS" WHERE "NAME" = 'Alice'
+```

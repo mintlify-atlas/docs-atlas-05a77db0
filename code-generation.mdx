@@ -1,0 +1,233 @@
+---
+title: "Generating Slick Table and query code from a database"
+description: "Use Slick's schema code generator to automatically create Table classes, TableQuery values, and case classes from an existing database schema."
+---
+
+Slick's code generator reads an existing database schema over JDBC and produces idiomatic Scala source code that is ready to use with Slick queries. Instead of writing table definitions by hand, you point the generator at a running database, and it emits `Table` classes, `TableQuery` values, and case classes that mirror every table it finds. The generated code can be committed to source control or produced on every build as part of a managed-source pipeline.
+
+## What the generator produces
+
+By default, running the generator against a schema creates a file called `Tables.scala` containing:
+
+- A `Table` class for each database table, with typed column definitions
+- A `TableQuery` value (e.g. `val Users = TableQuery[Users]`) for each table, usable in collection-style queries
+- A case class (entity type) holding a complete row's values
+
+For tables with more than 22 columns, Slick uses `HList`-based projections internally so that the generated `def *` and `def ?` still behave the same way, despite Scala's tuple arity limit.
+
+The generated file also includes a `trait Tables` alongside the default `object Tables`, enabling the cake pattern if you need to mix the definitions into your own profile object.
+
+<Warning>
+Do not mix the generated `object Tables` with a different Slick profile at runtime. The object is bound to the profile used during code generation, and using it with another profile will cause runtime errors. The generated `trait Tables` can technically be used with a different profile, but this is currently untested and unsupported.
+</Warning>
+
+## Adding the dependency
+
+<Tabs>
+  <Tab title="sbt">
+    ```scala build.sbt
+    libraryDependencies += "com.typesafe.slick" %% "slick-codegen" % "3.6.1"
+    ```
+  </Tab>
+  <Tab title="Maven">
+    ```xml pom.xml
+    <dependency>
+      <groupId>com.typesafe.slick</groupId>
+      <artifactId>slick-codegen_2.13</artifactId>
+      <version>3.6.1</version>
+    </dependency>
+    ```
+  </Tab>
+</Tabs>
+
+## Running the generator
+
+### Command line / main method
+
+`SourceCodeGenerator` ships with a `main` method you can invoke directly. The two most common forms are:
+
+```scala
+// Using a Typesafe Config URI (reads profile and JDBC settings from application.conf)
+slick.codegen.SourceCodeGenerator.main(
+  Array("#slick.db.default", "./src/main/scala")
+)
+
+// Explicit profile, driver, URL, output directory, and package
+slick.codegen.SourceCodeGenerator.main(
+  Array(
+    "slick.jdbc.H2Profile",
+    "org.h2.Driver",
+    "jdbc:h2:mem:test",
+    "./src/main/scala",
+    "com.example.db"
+  )
+)
+
+// With database credentials
+slick.codegen.SourceCodeGenerator.main(
+  Array(
+    "slick.jdbc.PostgresProfile",
+    "org.postgresql.Driver",
+    "jdbc:postgresql://localhost/mydb",
+    "./src/main/scala",
+    "com.example.db",
+    "dbuser",
+    "dbpassword"
+  )
+)
+```
+
+The positional arguments are:
+
+| Position | Parameter | Example |
+|---|---|---|
+| 1 | Slick profile class | `slick.jdbc.H2Profile` |
+| 2 | JDBC driver class | `org.h2.Driver` |
+| 3 | JDBC URL | `jdbc:h2:mem:test` |
+| 4 | Output directory | `./src/main/scala` |
+| 5 | Scala package | `com.example.db` |
+| 6 (optional) | Database user | `alice` |
+| 7 (optional) | Database password | `secret` |
+
+### Programmatic use
+
+Call `SourceCodeGenerator.run` directly for more control, for example inside a custom sbt task or a bootstrap script:
+
+```scala
+slick.codegen.SourceCodeGenerator.run(
+  profile          = "slick.jdbc.H2Profile",
+  jdbcDriver       = "org.h2.Driver",
+  url              = "jdbc:h2:mem:test",
+  outputDir        = "./src/main/scala",
+  pkg              = "com.example.db",
+  user             = None,
+  password         = None,
+  ignoreInvalidDefaults = true,
+  outputToMultipleFiles = false
+)
+```
+
+### SBT integration as a source generator
+
+The generator can run automatically before every compilation using sbt's `sourceGenerators` mechanism. An annotated example project is available at [github.com/slick/slick-codegen-example](https://github.com/slick/slick-codegen-example).
+
+A minimal setup in `build.sbt` looks like this:
+
+```scala build.sbt
+Compile / sourceGenerators += Def.task {
+  val outputDir = (Compile / sourceManaged).value / "slick"
+  slick.codegen.SourceCodeGenerator.run(
+    profile          = "slick.jdbc.PostgresProfile",
+    jdbcDriver       = "org.postgresql.Driver",
+    url              = "jdbc:postgresql://localhost/mydb",
+    outputDir        = outputDir.getPath,
+    pkg              = "com.example.db",
+    user             = Some("dbuser"),
+    password         = Some("dbpassword"),
+    ignoreInvalidDefaults = true,
+    outputToMultipleFiles = false
+  )
+  (outputDir / "com" / "example" / "db" / "Tables.scala") :: Nil
+}.taskValue
+```
+
+<Note>
+Clean the `target/scala-x.y/src_managed` directory before re-running the generator if you have changed the database schema. Stale generated files in `src_managed` are not automatically removed and can cause compilation errors when tables are renamed or dropped.
+</Note>
+
+## Generated code structure
+
+With default settings the generator writes a single file, `Tables.scala`, structured like this:
+
+```scala Tables.scala
+// Auto-generated Slick data model
+package com.example.db
+
+import slick.jdbc.PostgresProfile.api._
+
+object Tables extends Tables
+
+trait Tables {
+  val profile = slick.jdbc.PostgresProfile
+
+  import profile.api._
+
+  // Entity case class
+  case class UsersRow(id: Int, name: String, email: String)
+
+  // Table class
+  class Users(_tableTag: Tag)
+      extends profile.api.Table[UsersRow](_tableTag, "users") {
+    def * = (id, name, email) <> (UsersRow.tupled, UsersRow.unapply)
+    val id    = column[Int]("id", O.AutoInc, O.PrimaryKey)
+    val name  = column[String]("name")
+    val email = column[String]("email")
+  }
+
+  // TableQuery value
+  lazy val Users = new TableQuery(tag => new Users(tag))
+}
+```
+
+When `outputToMultipleFiles` is set to `true`, the generator creates one `trait` per table and a `Tables.scala` that stacks them all together, keeping individual files manageable for large schemas.
+
+## Customizing the generator
+
+The generator is structured as a hierarchy of sub-generators. `SourceCodeGenerator` owns a factory method `Table` that creates a sub-generator for each table, and each `Table` sub-generator owns further sub-generators for columns, primary keys, foreign keys, indices, and entity types. You can override any factory method to change or replace the corresponding output.
+
+A common customization is to control naming conventions and add custom imports:
+
+```scala
+import slick.codegen.SourceCodeGenerator
+import slick.jdbc.H2Profile
+
+val db = Database.forURL("jdbc:h2:mem:test1;DB_CLOSE_DELAY=-1", driver = "org.h2.Driver")
+
+val modelAction = H2Profile.createModel(Some(H2Profile.defaultTables))
+val modelFuture = db.run(modelAction)
+
+val codegenFuture = modelFuture.map { model =>
+  new SourceCodeGenerator(model) {
+
+    // Change how entity case class names are derived from table names
+    override def entityName =
+      dbTableName => dbTableName.dropRight(1).toLowerCase.toCamelCase
+
+    // Change how TableQuery val names are derived from table names
+    override def tableName =
+      dbTableName => dbTableName.toLowerCase.toCamelCase
+
+    // Prepend a custom import to every generated file
+    override def code =
+      "import foo.{MyCustomType, MyCustomTypeMapper}" + "\n" + super.code
+
+    // Override table-level sub-generator
+    override def Table = new Table(_) {
+
+      // Disable case class generation for tables with more than 22 columns;
+      // an HList-based type will be used instead (the pre-3.3 behaviour)
+      override def hugeClassEnabled = false
+
+      // Override column-level sub-generator
+      override def Column = new Column(_) {
+        // Map a specific column to a custom Scala type
+        override def rawType =
+          if (this.model.name == "SOME_SPECIAL_COLUMN_NAME") "MyCustomType"
+          else super.rawType
+      }
+    }
+  }
+}
+
+codegenFuture.foreach { codegen =>
+  codegen.writeToFile(
+    "slick.jdbc.H2Profile",
+    "some/folder/",
+    "some.package",
+    "Tables",
+    "Tables.scala"
+  )
+}
+```
+
+The full list of overridable methods is documented in the `SourceCodeGenerator` Scaladoc. Key override points include `entityName`, `tableName`, `code`, `Table`, `Column`, `PrimaryKey`, `ForeignKey`, and `Index`.

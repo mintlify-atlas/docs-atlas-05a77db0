@@ -1,0 +1,115 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Slick",
+  "projectDescription": "Slick is a Functional Relational Mapping (FRM) library for Scala that enables type-safe, composable database queries using a collections-like API, with support for async/streaming execution across 9+ databases.",
+  "theme": "palm",
+  "primaryColor": "#f47024",
+  "lightColor": "#7c1c2c",
+  "darkColor": "#5c5c5c",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "supported-databases"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "schemas",
+              "queries",
+              "dbio-actions",
+              "plain-sql"
+            ]
+          },
+          {
+            "group": "Database Setup",
+            "pages": [
+              "database-configuration",
+              "connection-pooling",
+              "configuration-reference"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "code-generation",
+              "user-defined",
+              "transactions",
+              "migrations"
+            ]
+          },
+          {
+            "group": "Migration & Upgrade",
+            "pages": [
+              "upgrade",
+              "coming-from-sql",
+              "coming-from-orm"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/query",
+              "api/dbio",
+              "api/schema"
+            ]
+          },
+          {
+            "group": "Profiles",
+            "pages": [
+              "api/profiles-overview",
+              "api/jdbc-profile"
+            ]
+          },
+          {
+            "group": "Modules",
+            "pages": [
+              "api/slick-hikaricp",
+              "api/slick-codegen"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Type-safe query DSL inspired by Scala collections API",
+    "Asynchronous database execution using Scala Futures",
+    "Reactive Streams support for streaming large result sets",
+    "Composable database actions (DBIOAction) with for-comprehensions",
+    "Schema code generation from existing database schemas",
+    "Plain SQL fallback with type-safe string interpolation",
+    "HikariCP connection pool integration",
+    "Support for 9+ databases: PostgreSQL, MySQL, H2, SQLite, Oracle, DB2, SQL Server, Derby, HSQLDB",
+    "Cross-compilation for Scala 2.12, 2.13, and 3.x"
+  ],
+  "publicApiSurface": [
+    "slick.jdbc.{H2Profile, PostgresProfile, MySQLProfile, ...}.api._",
+    "TableQuery[T <: Table[_]]",
+    "Table[T](tag, tableName)",
+    "column[T](name, options*)",
+    "DBIOAction[+R, +S <: NoStream, -E <: Effect]",
+    "DBIO[+R] / StreamingDBIO[+R, +T]",
+    "Database.forConfig(path)",
+    "Database.forURL(url, driver)",
+    "db.run(action)",
+    "db.stream(action)",
+    "Query[E, U, C[_]]",
+    "Rep[T]",
+    "Compiled[T <: Executable[_, _]]",
+    "sql\"...\".as[T] / sqlu\"...\" / tsql\"...\"",
+    "slick.codegen.SourceCodeGenerator"
+  ]
+}

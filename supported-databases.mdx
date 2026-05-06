@@ -1,0 +1,128 @@
+---
+title: "Supported databases, profiles, and JDBC drivers in Slick"
+description: "Slick supports PostgreSQL, MySQL, Oracle, DB2, SQL Server, H2, SQLite, Derby, and HSQLDB with database-specific profiles and JDBC drivers."
+---
+
+Slick generates SQL through database-specific profile objects. Each profile encapsulates the SQL dialect, type mappings, and capabilities of a particular database. To use a database, add its JDBC driver to your build and import the corresponding profile's `api` object.
+
+## Supported databases
+
+The following databases are directly supported and covered by Slick's automated compatibility test suite.
+
+| Database        | JDBC driver dependency                                                        | Profile class       |
+|-----------------|-------------------------------------------------------------------------------|---------------------|
+| PostgreSQL      | `"org.postgresql" % "postgresql" % "42.5.0"`                                  | `PostgresProfile`   |
+| MySQL           | `"com.mysql" % "mysql-connector-j" % "8.0.33"`                                | `MySQLProfile`      |
+| SQL Server      | `"com.microsoft.sqlserver" % "mssql-jdbc" % "7.2.2.jre11"`                    | `SQLServerProfile`  |
+| Oracle          | `"com.oracle.database.jdbc.debug" % "ojdbc8_g" % "21.6.0.0.1"`               | `OracleProfile`     |
+| DB2             | `"com.ibm.db2.jcc" % "db2jcc" % "db2jcc4"`                                   | `DB2Profile`        |
+| Derby / JavaDB  | `"org.apache.derby" % "derby" % "10.14.2.0"`                                  | `DerbyProfile`      |
+| H2              | `"com.h2database" % "h2" % "1.4.200"`                                         | `H2Profile`         |
+| HSQLDB          | `"org.hsqldb" % "hsqldb" % "2.5.2"`                                           | `HsqldbProfile`     |
+| SQLite          | `"org.xerial" % "sqlite-jdbc" % "3.39.2.1"`                                   | `SQLiteProfile`     |
+
+## Importing a profile
+
+Every profile exposes an `api` object that provides all commonly needed imports: `Table`, `TableQuery`, `column`, `DBIO`, `Database`, query operators, and type conversions. Import it at the top of each file that defines a schema or runs queries.
+
+<CodeGroup>
+
+```scala PostgreSQL
+import slick.jdbc.PostgresProfile.api._
+```
+
+```scala MySQL
+import slick.jdbc.MySQLProfile.api._
+```
+
+```scala SQL Server
+import slick.jdbc.SQLServerProfile.api._
+```
+
+```scala Oracle
+import slick.jdbc.OracleProfile.api._
+```
+
+```scala DB2
+import slick.jdbc.DB2Profile.api._
+```
+
+```scala H2
+import slick.jdbc.H2Profile.api._
+```
+
+```scala HSQLDB
+import slick.jdbc.HsqldbProfile.api._
+```
+
+```scala Derby
+import slick.jdbc.DerbyProfile.api._
+```
+
+```scala SQLite
+import slick.jdbc.SQLiteProfile.api._
+```
+
+</CodeGroup>
+
+<Warning>
+  The profile import must be consistent across all files that share schema definitions. Mixing profiles in the same query scope causes compile errors because `Table` and column types are members of the profile.
+</Warning>
+
+## Configuring the JDBC driver
+
+Add the JDBC driver for your database as a dependency in your build, then reference it in `application.conf`. Below are `application.conf` examples for H2 and PostgreSQL.
+
+<CodeGroup>
+
+```hocon H2 (in-memory)
+h2mem1 = {
+  url               = "jdbc:h2:mem:test1"
+  driver            = org.h2.Driver
+  connectionPool    = disabled
+  keepAliveConnection = true
+}
+```
+
+```hocon PostgreSQL
+mydb = {
+  connectionPool = "HikariCP"
+  dataSourceClass = "org.postgresql.ds.PGSimpleDataSource"
+  properties = {
+    serverName   = "localhost"
+    portNumber   = "5432"
+    databaseName = "mydb"
+    user         = "postgres"
+    password     = "postgres"
+  }
+  numThreads = 10
+}
+```
+
+```hocon MySQL
+mydb = {
+  driver         = "com.mysql.cj.jdbc.Driver"
+  url            = "jdbc:mysql://127.0.0.1:3306/mydb?serverTimezone=UTC"
+  user           = "user"
+  password       = "pass"
+  connectionPool = disabled
+}
+```
+
+</CodeGroup>
+
+Load the configuration in your application using `Database.forConfig`:
+
+```scala
+val db = Database.forConfig("h2mem1")
+```
+
+## Other databases
+
+Databases not listed above can still be accessed using Slick's `JdbcProfile` directly with a generic or custom profile. Feature support will be reduced — capabilities that depend on database-specific SQL generation may not work or may require manual SQL fallback using Slick's [plain SQL interpolators](/plain-sql).
+
+Writing a fully featured profile for a new SQL database is supported through Slick's extensible profile and compiler system.
+
+<Tip>
+  Use H2 in in-memory mode (`jdbc:h2:mem:`) during development and testing. It requires no installation, starts instantly, and supports most of Slick's query features. Switch to your production database profile by changing a single import and updating `application.conf`.
+</Tip>

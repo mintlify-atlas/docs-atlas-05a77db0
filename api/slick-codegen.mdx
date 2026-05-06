@@ -1,0 +1,303 @@
+---
+title: "slick-codegen source code generator complete reference"
+description: "Reference for Slick's SourceCodeGenerator API, including all customizable methods for generating Table classes, column types, and naming conventions."
+---
+
+The `slick-codegen` module introspects a live database schema and generates Scala source code containing Slick `Table` definitions, case classes, and a combined `schema` value. It is most useful when working with existing databases or when you want to keep your Slick model in sync with the database without maintaining definitions by hand.
+
+## Dependency
+
+<Tabs>
+  <Tab title="sbt">
+    ```scala
+    libraryDependencies += "com.typesafe.slick" %% "slick-codegen" % "@VERSION@"
+    ```
+  </Tab>
+  <Tab title="Maven">
+    ```xml
+    <dependency>
+      <groupId>com.typesafe.slick</groupId>
+      <artifactId>slick-codegen_2.13</artifactId>
+      <version>@VERSION@</version>
+    </dependency>
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## SourceCodeGenerator.run
+
+The simplest way to generate code is through the static `run` method, which connects to the database, reads its schema, and writes Scala source files to disk.
+
+```scala
+object SourceCodeGenerator {
+  def run(
+    profile:              String,
+    jdbcDriver:           String,
+    url:                  String,
+    outputDir:            String,
+    pkg:                  String,
+    user:                 Option[String],
+    password:             Option[String],
+    ignoreInvalidDefaults: Boolean,
+    outputToMultipleFiles: Boolean
+  ): Unit
+}
+```
+
+<ParamField path="body.profile" type="String" required>
+  Fully qualified name of the Slick profile object to use for code generation. For example, `"slick.jdbc.PostgresProfile"` or `"slick.jdbc.H2Profile"`. The trailing `$` for the companion object is added automatically.
+</ParamField>
+
+<ParamField path="body.jdbcDriver" type="String" required>
+  Fully qualified JDBC driver class name. For example, `"org.postgresql.Driver"` or `"org.h2.Driver"`.
+</ParamField>
+
+<ParamField path="body.url" type="String" required>
+  JDBC connection URL for the database whose schema you want to introspect. For example, `"jdbc:postgresql://localhost/mydb"`.
+</ParamField>
+
+<ParamField path="body.outputDir" type="String" required>
+  Root directory where generated files are written. The package structure is created as subdirectories. For example, `"src/main/scala"`.
+</ParamField>
+
+<ParamField path="body.pkg" type="String" required>
+  Scala package for the generated code. For example, `"com.example.db"`. Files are written to `outputDir/com/example/db/`.
+</ParamField>
+
+<ParamField path="body.user" type="Option[String]">
+  Database username. Pass `None` if authentication is not required.
+</ParamField>
+
+<ParamField path="body.password" type="Option[String]">
+  Database password. Pass `None` if authentication is not required.
+</ParamField>
+
+<ParamField path="body.ignoreInvalidDefaults" type="boolean">
+  When `true`, columns whose default values cannot be parsed are generated without a default. When `false`, the generator throws an exception on unparseable defaults.
+</ParamField>
+
+<ParamField path="body.outputToMultipleFiles" type="boolean" default="false">
+  When `false`, all generated code is written to a single `Tables.scala` file. When `true`, each table is written to its own file named after the table class.
+</ParamField>
+
+### sbt integration example
+
+```scala
+// project/Build.scala or build.sbt
+Compile / sourceGenerators += Def.task {
+  val outputDir = (Compile / sourceManaged).value.getPath
+  slick.codegen.SourceCodeGenerator.run(
+    profile              = "slick.jdbc.PostgresProfile",
+    jdbcDriver           = "org.postgresql.Driver",
+    url                  = "jdbc:postgresql://localhost/mydb",
+    outputDir            = outputDir,
+    pkg                  = "com.example.db",
+    user                 = Some("myuser"),
+    password             = Some("secret"),
+    ignoreInvalidDefaults = true,
+    outputToMultipleFiles = false
+  )
+  val file = new File(outputDir + "/com/example/db/Tables.scala")
+  Seq(file)
+}.taskValue
+```
+
+---
+
+## Generated file structure
+
+When `outputToMultipleFiles = false` (the default), a single file `Tables.scala` is created:
+
+<Tabs>
+  <Tab title="Single file (Tables.scala)">
+    ```scala
+    package com.example.db
+
+    // AUTO-GENERATED Slick data model
+    trait Tables {
+      val profile: slick.jdbc.JdbcProfile
+      import profile.api._
+      import slick.model.ForeignKeyAction
+
+      lazy val schema: profile.SchemaDescription = Users.schema ++ Orders.schema
+
+      case class UsersRow(id: Int, name: String, email: String)
+
+      class Users(_tableTag: Tag) extends profile.api.Table[UsersRow](_tableTag, "USERS") {
+        def * = (id, name, email).mapTo[UsersRow]
+        val id    = column[Int]("ID",    O.AutoInc, O.PrimaryKey)
+        val name  = column[String]("NAME")
+        val email = column[String]("EMAIL")
+      }
+      lazy val Users = new TableQuery(new Users(_))
+
+      // ... Orders table follows
+    }
+    ```
+  </Tab>
+  <Tab title="Multiple files">
+    ```
+    src/main/scala/com/example/db/
+    ├── Tables.scala       ← shared schema val + imports
+    ├── Users.scala        ← UsersRow case class + Users TableQuery
+    └── Orders.scala       ← OrdersRow case class + Orders TableQuery
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Customization by subclassing
+
+`SourceCodeGenerator` is designed for extension. Override the virtual class factory methods to change any aspect of code generation without forking the entire generator.
+
+### Subclassing pattern
+
+```scala
+import slick.codegen.SourceCodeGenerator
+import slick.model.Model
+
+class MyGenerator(model: Model) extends SourceCodeGenerator(model) {
+
+  // Override at the table level
+  override def Table = new Table(_) {
+
+    // Change the entity case class name
+    override def entityName = (dbName: String) => dbName.toCamelCase + "Entity"
+
+    // Change the table class/value name
+    override def tableName = (dbName: String) => dbName.toCamelCase + "Table"
+
+    // Override at the column level
+    override def Column = new Column(_) {
+      // Map all TIMESTAMP columns to java.time.Instant
+      override def rawType = model.tpe match {
+        case "java.sql.Timestamp" => "java.time.Instant"
+        case other                => super.rawType
+      }
+    }
+  }
+}
+```
+
+Then pass the custom generator class to `run` via the `codeGeneratorClass` overload:
+
+```scala
+SourceCodeGenerator.run(
+  profile               = "slick.jdbc.PostgresProfile",
+  jdbcDriver            = "org.postgresql.Driver",
+  url                   = "jdbc:postgresql://localhost/mydb",
+  outputDir             = "src/main/scala",
+  pkg                   = "com.example.db",
+  user                  = Some("myuser"),
+  password              = Some("secret"),
+  ignoreInvalidDefaults = true,
+  codeGeneratorClass    = Some("com.example.MyGenerator"),
+  outputToMultipleFiles = false
+)
+```
+
+---
+
+## Key extension points
+
+### entityName
+
+```scala
+// AbstractGenerator
+def entityName: String => String
+// Default: dbName.toCamelCase + "Row"
+```
+
+Maps a database table name to the generated case class name. Override at the generator level (not inside `Table`) to apply the change globally.
+
+```scala
+override def entityName = (dbName: String) => dbName.toCamelCase   // drops the "Row" suffix
+```
+
+### tableName
+
+```scala
+// AbstractGenerator
+def tableName: String => String
+// Default: dbName.toCamelCase
+```
+
+Maps a database table name to both the Slick `Table` class name and the `TableQuery` value name.
+
+```scala
+override def tableName = (dbName: String) => "Tbl" + dbName.toCamelCase
+```
+
+### tableCode (Table-level)
+
+Override the `Table` virtual class factory to customise any aspect of a single table's generated output — including whether the table is emitted at all:
+
+```scala
+override def Table = new Table(_) {
+  // Skip tables whose names start with "tmp_"
+  override def enabled = !model.name.table.startsWith("tmp_")
+}
+```
+
+### columnCode (Column-level)
+
+Override the `Column` virtual class factory inside `Table` to customise column names, types, or options:
+
+```scala
+override def Column = new Column(_) {
+  // Rename database column to a camelCase Scala identifier
+  override def rawName = model.name.toCamelCase.uncapitalize
+
+  // Override the Scala type for specific SQL types
+  override def rawType = model.tpe match {
+    case "java.sql.Date"      => "java.time.LocalDate"
+    case "java.sql.Timestamp" => "java.time.Instant"
+    case other                => super.rawType
+  }
+}
+```
+
+### Disabling DDL generation
+
+```scala
+override val ddlEnabled = false
+```
+
+Set `ddlEnabled = false` on the generator to omit the combined `schema` lazy val from the output.
+
+---
+
+## Virtual class hierarchy
+
+The generator is structured as nested virtual classes. Each level has a factory method (`def Table`, `def Column`, etc.) that you override to swap in a custom sub-generator. The structure is:
+
+<Tree>
+  <Tree.Folder name="SourceCodeGenerator" defaultOpen>
+    <Tree.Folder name="Table (per database table)" defaultOpen>
+      <Tree.File name="EntityType — case class or type alias" />
+      <Tree.File name="PlainSqlMapper — GetResult mapper" />
+      <Tree.File name="TableClass — Table[T] subclass" />
+      <Tree.File name="TableValue — TableQuery[T] val" />
+      <Tree.Folder name="Column (per column)">
+        <Tree.File name="rawType — Scala type string" />
+        <Tree.File name="options — ColumnOption list" />
+      </Tree.Folder>
+      <Tree.File name="PrimaryKey — primary key definition" />
+      <Tree.File name="ForeignKey — foreign key definition" />
+      <Tree.File name="Index — index definition" />
+    </Tree.Folder>
+  </Tree.Folder>
+</Tree>
+
+<Note>
+  The generated `Tables` trait is profile-agnostic by default — it refers to `profile.api._` rather than a specific profile. To use the generated code, mix the trait into an object that provides a concrete profile.
+
+  ```scala
+  object MyTables extends Tables {
+    val profile = slick.jdbc.PostgresProfile
+  }
+  ```
+</Note>

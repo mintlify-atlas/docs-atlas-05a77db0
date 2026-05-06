@@ -1,133 +1,104 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "Slick: Scala's Functional Relational Mapping Library"
+description: "Slick lets you query databases using idiomatic Scala collections syntax with full type safety, async execution, and support for 9+ databases."
 ---
 
-## Setting up
+Slick (Scala Language-Integrated Connection Kit) is a modern database access library for Scala. It lets you query relational databases the way you work with Scala collections — with full compile-time type safety, composable queries, and asynchronous execution via `Future` and Reactive Streams.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Add Slick to your project and run your first database query in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Schemas" icon="table" href="/schemas">
+    Define type-safe table mappings and work with your database schema.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Queries" icon="magnifying-glass" href="/queries">
+    Write composable, type-checked queries using Scala's collections API.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Database I/O Actions" icon="bolt" href="/dbio-actions">
+    Combine and execute database operations asynchronously with DBIOAction.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Slick?
 
-Everything you need to create world-class documentation.
+Slick brings your database into Scala — letting you work with stored data using the same patterns you use for in-memory collections. Write queries in Scala, get compile-time feedback on errors, and run them asynchronously without blocking.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Type Safety" icon="shield-check" href="/schemas">
+    Misspelled a column name? The compiler tells you before you run. Every query is checked at compile time.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Async by Default" icon="arrows-spin" href="/dbio-actions">
+    All database calls return `Future` values. Compose actions with for-comprehensions and run them non-blocking.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Reactive Streams" icon="wave-sine" href="/dbio-actions">
+    Stream large result sets directly from the database with back-pressure control via the Reactive Streams API.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Plain SQL Fallback" icon="code" href="/plain-sql">
+    Need custom SQL? Use the `sql`, `sqlu`, and `tsql` interpolators for safe, parameterized plain SQL queries.
   </Card>
-</Columns>
+</CardGroup>
 
-## Make your content agent ready
+## Get started
 
-Make your docs work for humans and AI agents alike.
+<Steps>
+  <Step title="Add Slick to your build">
+    Add the dependency to your `build.sbt` for sbt or `pom.xml` for Maven.
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+    ```scala build.sbt
+    libraryDependencies ++= Seq(
+      "com.typesafe.slick" %% "slick" % "3.6.1",
+      "org.slf4j" % "slf4j-nop" % "1.7.26",
+      "com.typesafe.slick" %% "slick-hikaricp" % "3.6.1"
+    )
+    ```
+  </Step>
+  <Step title="Choose a database profile">
+    Import the profile for your database. Each profile exposes a complete API.
 
-## Need inspiration?
+    ```scala
+    import slick.jdbc.PostgresProfile.api._
+    ```
+  </Step>
+  <Step title="Define your schema">
+    Map database tables to Scala classes using `Table` and `TableQuery`.
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    ```scala
+    case class User(id: Int, name: String, email: String)
+
+    class Users(tag: Tag) extends Table[User](tag, "USERS") {
+      def id    = column[Int]("ID", O.PrimaryKey, O.AutoInc)
+      def name  = column[String]("NAME")
+      def email = column[String]("EMAIL")
+      def *     = (id, name, email).mapTo[User]
+    }
+
+    val users = TableQuery[Users]
+    ```
+  </Step>
+  <Step title="Run your first query">
+    Execute queries asynchronously using `db.run`.
+
+    ```scala
+    val db = Database.forConfig("mydb")
+
+    // SELECT * FROM USERS WHERE NAME = 'Alice'
+    val result: Future[Seq[User]] =
+      db.run(users.filter(_.name === "Alice").result)
+    ```
+  </Step>
+</Steps>
+
+## Explore the docs
+
+<CardGroup cols={3}>
+  <Card title="Supported Databases" icon="database" href="/supported-databases">
+    PostgreSQL, MySQL, Oracle, SQL Server, H2, SQLite, and more.
+  </Card>
+  <Card title="Code Generation" icon="wand-magic-sparkles" href="/code-generation">
+    Generate table definitions automatically from an existing database schema.
+  </Card>
+  <Card title="API Reference" icon="book" href="/api/query">
+    Full reference for Query, DBIOAction, Table, and all core types.
+  </Card>
+</CardGroup>

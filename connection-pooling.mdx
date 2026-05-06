@@ -1,0 +1,229 @@
+---
+title: "Configuring HikariCP connection pooling for Slick apps"
+description: "Configure HikariCP connection pooling in Slick for improved performance, connection limits, keep-alive, and monitoring in production apps."
+---
+
+Slick delegates connection pooling to HikariCP, a fast and production-proven JDBC connection pool library. Without a pool, each database action opens and closes a raw JDBC connection, which is slow and wastes database server resources. With HikariCP, Slick re-uses a bounded set of connections, controls concurrency through the async executor thread pool, and allows you to tune timeouts and keep-alive behavior for your workload.
+
+## Why use a connection pool
+
+<CardGroup cols={2}>
+  <Card title="Performance" icon="bolt">
+    Opening a JDBC connection involves a network round-trip and authentication. Pooling amortizes this cost by reusing established connections.
+  </Card>
+  <Card title="Resource limits" icon="shield">
+    Databases impose per-user connection limits. A pool enforces a ceiling, preventing your application from exhausting server resources under load.
+  </Card>
+  <Card title="Back-pressure" icon="gauge">
+    Requests that exceed the pool size queue up in Slick's async executor. You control queue depth to shed load gracefully.
+  </Card>
+  <Card title="Monitoring" icon="chart-bar">
+    HikariCP exposes pool metrics via JMX. Slick's async executor adds its own MBean for thread pool and queue depth visibility.
+  </Card>
+</CardGroup>
+
+## Adding the dependency
+
+HikariCP support is in a separate module. Add both `slick` and `slick-hikaricp` to your build:
+
+<CodeGroup>
+
+```scala build.sbt
+libraryDependencies ++= Seq(
+  "com.typesafe.slick" %% "slick"          % "3.6.0",
+  "com.typesafe.slick" %% "slick-hikaricp" % "3.6.0"
+)
+```
+
+```xml pom.xml
+<dependencies>
+  <dependency>
+    <groupId>com.typesafe.slick</groupId>
+    <artifactId>slick_2.13</artifactId>
+    <version>3.6.0</version>
+  </dependency>
+  <dependency>
+    <groupId>com.typesafe.slick</groupId>
+    <artifactId>slick-hikaricp_2.13</artifactId>
+    <version>3.6.0</version>
+  </dependency>
+</dependencies>
+```
+
+</CodeGroup>
+
+## Basic HikariCP configuration
+
+Set `connectionPool = "HikariCP"` in your database block to activate pooling. When this key is present, Slick loads `slick-hikaricp` and configures HikariCP from the same block.
+
+```hocon application.conf
+mydb = {
+  connectionPool  = "HikariCP"
+  dataSourceClass = "org.postgresql.ds.PGSimpleDataSource"
+  properties = {
+    serverName   = "localhost"
+    portNumber   = "5432"
+    databaseName = "mydb"
+    user         = "postgres"
+    password     = "postgres"
+  }
+  numThreads = 10
+}
+```
+
+```scala scala
+val db = Database.forConfig("mydb")
+```
+
+## Full configuration reference
+
+<AccordionGroup>
+  <Accordion title="Core pool settings" defaultOpen={true}>
+    <ParamField path="connectionPool" type="string" default="HikariCP">
+      Connection pool implementation. Set to `"HikariCP"` to enable pooling, or `disabled` to use direct JDBC connections.
+    </ParamField>
+    <ParamField path="numThreads" type="number" default="20">
+      Number of threads in Slick's async executor. This value is also used as the default for `maxConnections` and `minConnections` when those keys are not set explicitly.
+    </ParamField>
+    <ParamField path="maxConnections" type="number" default="numThreads">
+      Maximum size of the HikariCP connection pool (`maximumPoolSize`). Can be set higher than `numThreads` to hold connections open during long-running transactions.
+    </ParamField>
+    <ParamField path="minConnections" type="number" default="numThreads">
+      Minimum number of idle connections HikariCP maintains (`minimumIdle`). Setting this equal to `maxConnections` creates a fixed-size pool.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Timeout settings">
+    <ParamField path="connectionTimeout" type="number" default="30000">
+      Maximum time (in milliseconds) a caller waits to acquire a connection from the pool. Throws `SQLException` if exceeded. Default is 30 seconds.
+    </ParamField>
+    <ParamField path="validationTimeout" type="number" default="5000">
+      Maximum time (in milliseconds) HikariCP waits for a connection to be validated as alive. Must be less than `connectionTimeout`. Default is 5 seconds.
+    </ParamField>
+    <ParamField path="idleTimeout" type="number" default="600000">
+      Maximum time (in milliseconds) a connection is allowed to sit idle in the pool before being retired. Set to `0` to disable. Default is 10 minutes.
+    </ParamField>
+    <ParamField path="maxLifetime" type="number" default="1800000">
+      Maximum lifetime (in milliseconds) of a connection in the pool. Connections older than this are retired and replaced. Default is 30 minutes.
+    </ParamField>
+    <ParamField path="leakDetectionThreshold" type="number" default="0">
+      Time (in milliseconds) a connection may be borrowed before HikariCP logs a warning. Set to `0` to disable leak detection.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Connection validation and initialization">
+    <ParamField path="connectionTestQuery" type="string">
+      SQL query executed to validate a connection before handing it to a caller (e.g. `SELECT 1`). Only needed for JDBC3 drivers that do not support `Connection.isValid()`.
+    </ParamField>
+    <ParamField path="connectionInitSql" type="string">
+      SQL statement executed on every new connection after it is created. Useful for setting session-level parameters such as `SET search_path = myschema`.
+    </ParamField>
+    <ParamField path="initializationFailTimeout" type="number" default="-1">
+      Controls whether HikariCP fails to start if an initial connection cannot be obtained. `-1` disables the check (pool starts even if the database is unreachable).
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Connection identity and behaviour">
+    <ParamField path="keepAliveTime" type="number" default="0">
+      Time (in milliseconds) between keep-alive pings sent on idle connections. Set to a value shorter than your database's idle connection timeout to prevent the database from closing idle connections.
+    </ParamField>
+    <ParamField path="autoCommit" type="boolean" default="true">
+      Default auto-commit state for connections. Slick manages transactions explicitly, so this generally stays `true`.
+    </ParamField>
+    <ParamField path="transactionIsolation" type="string">
+      Transaction isolation level. Accepted values: `READ_UNCOMMITTED`, `READ_COMMITTED`, `REPEATABLE_READ`, `SERIALIZABLE`.
+    </ParamField>
+    <ParamField path="schema" type="string">
+      Default schema to set on all connections.
+    </ParamField>
+    <ParamField path="catalog" type="string">
+      Default catalog to set on all connections.
+    </ParamField>
+    <ParamField path="readOnly" type="boolean" default="false">
+      Set connections to read-only mode.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Monitoring and diagnostics">
+    <ParamField path="poolName" type="string">
+      Name for this pool. Used as the JMX bean name. Defaults to the config path key (e.g. `mydb`).
+    </ParamField>
+    <ParamField path="registerMbeans" type="boolean" default="false">
+      Register HikariCP and Slick async executor management beans with JMX. When enabled, the following MBeans are registered:
+      - `slick:type=AsyncExecutor,name=<poolName>`
+      - `com.zaxxer.hikari:type=PoolConfig (<poolName>)`
+      - `com.zaxxer.hikari:type=Pool (<poolName>)`
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+## Production-ready PostgreSQL example
+
+```hocon application.conf
+mydb = {
+  connectionPool        = "HikariCP"
+  dataSourceClass       = "org.postgresql.ds.PGSimpleDataSource"
+  properties = {
+    serverName   = "db.example.com"
+    portNumber   = "5432"
+    databaseName = "production"
+    user         = ${PG_USER}
+    password     = ${PG_PASSWORD}
+  }
+
+  # Thread pool / connection pool sizing
+  numThreads     = 10
+  maxConnections = 10
+  minConnections = 10
+
+  # Timeouts
+  connectionTimeout    = 30000   # 30 s
+  validationTimeout    = 5000    # 5 s
+  idleTimeout          = 600000  # 10 min
+  maxLifetime          = 1800000 # 30 min
+
+  # Keep-alive to prevent idle connection drops
+  keepAliveTime        = 60000   # 1 min
+
+  # Monitoring
+  poolName       = "mydb"
+  registerMbeans = true
+}
+```
+
+## Disabling pooling for embedded databases
+
+Embedded databases such as H2, SQLite, and Derby run in-process and do not benefit from connection pooling. Set `connectionPool = disabled` to use direct JDBC connections instead.
+
+```hocon application.conf
+h2mem1 = {
+  url               = "jdbc:h2:mem:test1"
+  driver            = org.h2.Driver
+  connectionPool    = disabled
+  keepAliveConnection = true
+}
+```
+
+<Note>
+Set `keepAliveConnection = true` for H2 in-memory databases. Without it, H2 drops the in-memory database as soon as all connections close, which can cause `JdbcSQLException: Database may be already in use` or data loss between operations.
+</Note>
+
+## Thread pool and connection pool sizing
+
+Slick's async executor thread pool and the HikariCP connection pool are closely related. Each thread in the executor pool claims one connection from HikariCP when it runs a database action.
+
+<Steps>
+  <Step title="Set numThreads">
+    Choose the number of concurrent database operations your application needs. For a typical web application, start with `numThreads = 10`.
+  </Step>
+  <Step title="Set maxConnections">
+    Set `maxConnections` equal to `numThreads` for a simple fixed-size pool. Set it higher only if your application uses long-running transactions that hold a connection while performing other async work.
+  </Step>
+  <Step title="Set minConnections">
+    Set `minConnections` equal to `maxConnections` to create a fixed-size pool. This avoids the latency of establishing new connections under sudden load spikes.
+  </Step>
+</Steps>
+
+<Tip>
+The minimum size of the connection pool should always be at least as large as `numThreads`. If the pool is smaller than the thread pool, threads will block waiting for a free connection, defeating the purpose of async execution.
+</Tip>
